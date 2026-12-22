@@ -1,0 +1,24 @@
+{
+  "slug": "quire-epub-reader",
+  "name": "Quire: EPUB Reader",
+  "summary": "Read EPUB books right in Firefox, offline. Open or drop a file and Quire keeps your library and your place in every book. Contents, search, themes and text settings. No account, no server. Free, no ads, no tracking.",
+  "description": "Firefox can show a PDF but not an EPUB. Quire fills that gap: open an EPUB file, or drop it on Quire's page, and read it in a clean, distraction-free reader. Quire keeps the book in a library on your device and opens it again where you left off.\n\n**Reading**\n- Turn pages with the arrow keys, Space, the mouse wheel, a click near the edge of the page, or a swipe on a touch screen\n- On a wide screen two pages show side by side, like an open book. Or switch to one long scrolling page per chapter\n- Table of contents, the chapter you are in, and how far through the book you are\n- Search the whole book. Results are grouped by chapter with the words around them, and each match is marked on the page\n- Links inside the book work, and Back returns you to where you were. Links to websites open in a new tab\n- Full screen, and keyboard keys for everything: [ and ] for chapters, T for contents, / to search, + and - for text size, F for full screen\n\n**Make it yours**\n- Light, sepia and dark themes\n- The book's own font, or a serif or sans-serif one\n- Text size, line spacing, margins, and left-aligned or justified text\n- Turn the book's own styles off if a book is hard to read\n- Your settings apply to every book, and your place stays put when you change them\n\n**Your library**\n- Every book you open is kept on this device with its cover, so you can come back to it without finding the file again\n- Each book opens at the page where you stopped, with how far you have read shown on its cover\n- Sort by last read, date added, title or author. Remove a book with two clicks\n\n**Open books from the web**\n- On a computer, right-click a link to an EPUB file and choose \"Open EPUB in Quire\". Or paste the address of an EPUB file into Quire's page\n- Firefox asks you once for each site, at that moment, to let Quire download from it. Sites you allowed are listed in Quire and you can take any of them back\n\n**Safe by design**\n- A book is shown in a sandboxed frame that can run no scripts. Scripts inside a book are never run\n- A book can load nothing from the internet: only the pictures, fonts and styles inside the EPUB file itself. A book can't track you when you open it\n- Nothing leaves your device: no account, no server, no analytics\n\n**What it reads**\n- EPUB 2 and EPUB 3, including fixed-layout books such as picture books and comics, and right-to-left books\n- Embedded fonts, including the obfuscated fonts many publishers use\n- DRM-free books only. Books from Project Gutenberg, Standard Ebooks and shops that sell without DRM work. Books locked with DRM (Adobe, Kobo, Apple) can't be opened, and Quire says so\n\n**Permissions, and why**\nQuire asks for no website access when you install it. It stores your books and settings (storage) and adds \"Open EPUB in Quire\" to the menu for links (menus). Only when you open a book from a link does Firefox ask you to let Quire download from that one site.\n\n**Free, for real**\nEvery feature is unlocked for everyone. No ads, no account, no tracking. If Quire becomes your reading spot and you'd like to say thanks, there's a Ko-fi link on Quire's page. It's entirely optional and unlocks nothing.\n\n**Good to know**\n- Click the Quire button in the toolbar to open your library. On Firefox for Android, open Quire from Firefox's menu under Extensions, then tap Open EPUB to pick a book from your phone\n- Books are kept in this Firefox profile, and removing Quire removes its library too. Your EPUB files themselves are never changed",
+  "categories": {
+    "firefox": [
+      "other"
+    ]
+  },
+  "compatibility": [
+    "firefox",
+    "android"
+  ],
+  "license": "MPL-2.0",
+  "homepage": "https://github.com/C4rcer/Quire",
+  "support_url": "https://github.com/C4rcer/Quire/issues",
+  "contributions_url": "https://ko-fi.com/carcer7378",
+  "screenshot_captions": {
+    "1-reader.png": "Read EPUB books in Firefox, two pages side by side on a wide screen. Your place is kept in every book",
+    "2-library.png": "Your library on this device, with covers and how far you have read. No account, no upload",
+    "3-dark-search.png": "Dark, sepia and light themes, and search across the whole book with every match marked on the page"
+  }
+}

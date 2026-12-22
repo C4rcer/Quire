@@ -1,0 +1,19 @@
+# build output
+dist/
+web-ext-artifacts/
+node_modules/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# demo books for the store screenshots (fetched from Project Gutenberg, see README)
+tests/demo/books/
+
+# logs and OS files
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

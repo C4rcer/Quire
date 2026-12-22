@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Quire: EPUB Reader",
+  "short_name": "Quire",
+  "version": "0.1.0",
+  "description": "Read EPUB books in Firefox, offline. Open or drop a file and Quire keeps your library and your place. No account, no server. Free, no ads, no tracking.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "quire-epub-reader@c4rcer",
+      "strict_min_version": "142.0",
+      "data_collection_permissions": { "required": ["none"] }
+    },
+    "gecko_android": {
+      "strict_min_version": "142.0"
+    }
+  },
+  "permissions": ["storage", "menus"],
+  "optional_host_permissions": ["*://*/*"],
+  "background": {
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Quire: open your EPUB library",
+    "default_area": "navbar",
+    "default_icon": { "48": "icons/icon.svg", "96": "icons/icon.svg" }
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' blob: data:; style-src 'self' 'unsafe-inline' blob:; connect-src 'self' https: http:; frame-src 'self'; base-uri 'none'; form-action 'none'"
+  },
+  "options_ui": { "page": "app/app.html", "open_in_tab": true },
+  "icons": { "48": "icons/icon.svg", "96": "icons/icon.svg" }
+}

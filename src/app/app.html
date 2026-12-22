@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quire</title>
+  <link rel="icon" href="../icons/icon.svg">
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="../shared/support.css">
+  <link rel="stylesheet" href="../shared/more-addons.css">
+</head>
+<body data-view="library">
+  <!-- ============================================================ library -->
+  <div id="library">
+    <header class="topbar">
+      <span class="brand"><img src="../icons/icon.svg" alt="" width="22" height="22"> Quire</span>
+      <button id="openBtn" class="btn primary" type="button">Open EPUB</button>
+      <a class="support-pill" data-support title="Free forever, no ads, no tracking. Tips keep it maintained."><span class="heart">&#x2665;</span> Support</a>
+    </header>
+
+    <main class="lib-main">
+      <div id="libMsg" class="note" role="status" hidden></div>
+      <div id="supportCard" hidden></div>
+
+      <section id="intro" class="intro" hidden>
+        <h1>Your EPUB books, in Firefox</h1>
+        <p>Open an EPUB file, or drop one anywhere on this page. Quire keeps it in your library on this device and opens it where you left off.</p>
+        <div class="intro-actions">
+          <button id="introOpen" class="btn primary" type="button">Open an EPUB file</button>
+          <span class="fine desktop-only">or drag it here</span>
+        </div>
+      </section>
+
+      <section id="shelf" hidden>
+        <div class="shelf-head">
+          <h2>Library</h2>
+          <span id="libStats" class="fine"></span>
+          <label class="sort fine">Sort
+            <select id="sortBy">
+              <option value="opened">Last read</option>
+              <option value="added">Added</option>
+              <option value="title">Title</option>
+              <option value="author">Author</option>
+            </select>
+          </label>
+        </div>
+        <ul id="books" class="books"></ul>
+      </section>
+
+      <section id="linkCard" class="card">
+        <h2>Open from a link</h2>
+        <p class="fine">Paste the address of an EPUB file. Firefox asks you once to let Quire download from that site. On a computer you can also right-click a link to an EPUB file and choose &ldquo;Open EPUB in Quire&rdquo;.</p>
+        <form id="linkForm" class="row">
+          <input id="linkUrl" type="url" placeholder="https://example.com/book.epub" required autocomplete="off" spellcheck="false">
+          <button id="linkGo" class="btn" type="submit">Open</button>
+        </form>
+        <div id="sites" hidden>
+          <p class="fine">Sites Quire may download books from:</p>
+          <ul id="siteList" class="site-list"></ul>
+        </div>
+      </section>
+
+      <section id="about" class="card">
+        <h2>How Quire works</h2>
+        <ul class="facts">
+          <li><strong>Your books stay on this device.</strong> Quire keeps each book you open, its cover and your place in this Firefox (IndexedDB). It never uploads anything and has no account and no server.</li>
+          <li><strong>Books can&rsquo;t run code or phone home.</strong> A book is shown in a sandboxed frame that can run no scripts and load nothing from the internet: only the pictures, fonts and styles inside the EPUB file.</li>
+          <li><strong>EPUB 2 and EPUB 3,</strong> without DRM. Books bought with DRM (Adobe, Kobo, Apple) can&rsquo;t be opened; DRM-free books from Project Gutenberg, Standard Ebooks and many shops can.</li>
+          <li><strong>Keys:</strong> <kbd>&rarr;</kbd> <kbd>Space</kbd> next page, <kbd>&larr;</kbd> previous, <kbd>[</kbd> <kbd>]</kbd> chapters, <kbd>T</kbd> contents, <kbd>/</kbd> search, <kbd>+</kbd> <kbd>-</kbd> text size, <kbd>F</kbd> full screen, <kbd>Esc</kbd> closes a panel.</li>
+        </ul>
+      </section>
+
+      <section id="support" class="card">
+        <h2>Support</h2>
+        <p>Quire is free, has no ads and collects no data. Every feature is unlocked for everyone. If you enjoy reading with it, a tip on Ko-fi keeps it maintained. A rating on Firefox Add-ons also helps other people find it.</p>
+        <div class="row support-actions">
+          <a class="support-pill" data-support><span class="heart">&#x2665;</span> Support on Ko-fi</a>
+          <a class="rate-pill" data-rate><span class="star" aria-hidden="true">&#x2605;</span> Rate Quire on Firefox Add-ons</a>
+        </div>
+      </section>
+
+      <section id="moreAddons" class="card">
+        <h2>More free add-ons</h2>
+        <p class="fine">By the same developer, on the same terms: free, no ads, no tracking.</p>
+        <ul class="more-list" data-more-list></ul>
+        <a class="more-all" data-more-all>See them all on Firefox Add-ons</a>
+      </section>
+    </main>
+  </div>
+
+  <!-- ============================================================= reader -->
+  <div id="reader" hidden>
+    <header class="rbar">
+      <button id="backBtn" class="icon-btn" type="button" title="Library" aria-label="Back to the library">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="rtitle">
+        <span id="bookTitle"></span>
+        <span id="chapTitle"></span>
+      </div>
+      <button id="tocBtn" class="icon-btn" type="button" title="Contents (T)" aria-label="Contents" aria-expanded="false">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
+      <button id="searchBtn" class="icon-btn" type="button" title="Search in this book (/)" aria-label="Search" aria-expanded="false">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m10.3 10.3 3.4 3.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
+      <button id="displayBtn" class="icon-btn aa" type="button" title="Text and page (A)" aria-label="Text and page settings" aria-expanded="false">Aa</button>
+      <button id="fullBtn" class="icon-btn desktop-only" type="button" title="Full screen (F)" aria-label="Full screen">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </header>
+
+    <div id="stage">
+      <iframe id="page" title="Book" sandbox="allow-same-origin" srcdoc="<!DOCTYPE html><html><head><meta charset=&quot;utf-8&quot;><meta http-equiv=&quot;Content-Security-Policy&quot; content=&quot;default-src 'none'; img-src blob: data:; media-src blob:; font-src blob: data:; style-src 'unsafe-inline' blob:&quot;><style id=&quot;quire-user&quot;></style></head><body></body></html>"></iframe>
+      <div id="loading" class="loading" hidden>Opening&hellip;</div>
+    </div>
+
+    <footer class="rfoot">
+      <button id="prevBtn" class="icon-btn" type="button" title="Previous page" aria-label="Previous page">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button id="backLinkBtn" class="chip" type="button" hidden title="Back to where you were before following a link">&#x21a9; Back</button>
+      <input id="scrub" type="range" min="0" max="1000" step="1" value="0" aria-label="Position in the book">
+      <span id="where" class="where" aria-live="polite"></span>
+      <button id="nextBtn" class="icon-btn" type="button" title="Next page" aria-label="Next page">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </footer>
+
+    <aside id="tocPanel" class="panel left" hidden aria-label="Contents">
+      <div class="panel-head"><h2>Contents</h2><button class="icon-btn close" type="button" data-close aria-label="Close">&#x2715;</button></div>
+      <div id="bookInfo" class="book-info"></div>
+      <nav><ol id="tocList" class="toc"></ol></nav>
+    </aside>
+
+    <aside id="searchPanel" class="panel right" hidden aria-label="Search">
+      <div class="panel-head"><h2>Search</h2><button class="icon-btn close" type="button" data-close aria-label="Close">&#x2715;</button></div>
+      <form id="searchForm" class="row">
+        <input id="q" type="search" placeholder="Words in this book" autocomplete="off" spellcheck="false">
+        <button class="btn" type="submit">Find</button>
+      </form>
+      <p id="searchInfo" class="fine" role="status"></p>
+      <ol id="results" class="results"></ol>
+    </aside>
+
+    <div id="displayPanel" class="popover" hidden role="dialog" aria-label="Text and page">
+      <div class="set">
+        <span class="set-label">Theme</span>
+        <div class="seg" data-setting="theme">
+          <button type="button" data-value="light" class="sw sw-light">Light</button>
+          <button type="button" data-value="sepia" class="sw sw-sepia">Sepia</button>
+          <button type="button" data-value="dark" class="sw sw-dark">Dark</button>
+        </div>
+      </div>
+      <div class="set">
+        <span class="set-label">Font</span>
+        <div class="seg" data-setting="font">
+          <button type="button" data-value="book">Book&rsquo;s</button>
+          <button type="button" data-value="serif" class="f-serif">Serif</button>
+          <button type="button" data-value="sans" class="f-sans">Sans</button>
+        </div>
+      </div>
+      <div class="set">
+        <span class="set-label">Size</span>
+        <div class="stepper">
+          <button id="sizeDown" type="button" class="btn" aria-label="Smaller text">A&minus;</button>
+          <output id="sizeOut">100%</output>
+          <button id="sizeUp" type="button" class="btn" aria-label="Larger text">A+</button>
+        </div>
+      </div>
+      <div class="set">
+        <label class="set-label" for="lineHeight">Line spacing</label>
+        <select id="lineHeight">
+          <option value="0">Book&rsquo;s own</option>
+          <option value="1.2">1.2</option>
+          <option value="1.35">1.35</option>
+          <option value="1.5">1.5</option>
+          <option value="1.7">1.7</option>
+          <option value="2">2.0</option>
+        </select>
+      </div>
+      <div class="set">
+        <span class="set-label">Margins</span>
+        <div class="seg" data-setting="margin">
+          <button type="button" data-value="small">Small</button>
+          <button type="button" data-value="medium">Medium</button>
+          <button type="button" data-value="large">Large</button>
+        </div>
+      </div>
+      <div class="set">
+        <span class="set-label">Alignment</span>
+        <div class="seg" data-setting="justify">
+          <button type="button" data-value="book">Book&rsquo;s</button>
+          <button type="button" data-value="left">Left</button>
+          <button type="button" data-value="justify">Justified</button>
+        </div>
+      </div>
+      <div class="set">
+        <span class="set-label">Layout</span>
+        <div class="seg" data-setting="layout">
+          <button type="button" data-value="pages">Pages</button>
+          <button type="button" data-value="scroll">Scroll</button>
+        </div>
+      </div>
+      <label class="check desktop-only"><input id="spread" type="checkbox"> Two pages side by side in a wide window</label>
+      <label class="check"><input id="bookStyles" type="checkbox"> Use the book&rsquo;s own styles</label>
+      <div class="set-foot"><button id="resetDisplay" class="link" type="button">Reset to defaults</button></div>
+    </div>
+  </div>
+
+  <input id="file" type="file" accept=".epub,application/epub+zip" multiple hidden>
+  <div id="dropOverlay" class="drop-overlay" hidden><div>Drop EPUB files to open them</div></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

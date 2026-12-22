@@ -1,0 +1,222 @@
+# Quire: EPUB Reader
+
+Firefox add-on (desktop and Android) for reading EPUB books in Firefox,
+offline. Open a file or drop it on Quire's page; Quire keeps the book in a
+library on the device and opens it again where you left off. Free, every
+feature unlocked, no ads, no tracking, optional Ko-fi tip.
+
+Why this one: Firefox can show a PDF but not an EPUB. The add-on people use
+for it, EPUBReader, has about 120k users on AMO, 3.7 stars, was last updated
+in 2020-06, and asks at install for `webRequest`, `webRequestBlocking`,
+`<all_urls>` and `downloads`. Quire asks for no website access at install,
+needs no server, and never runs a book's scripts.
+
+On AMO: https://addons.mozilla.org/firefox/addon/quire-epub-reader/ (in review since
+2026-12-22). Source and issues: https://github.com/C4rcer/Quire.
+
+Not part of YouTube/Twitch Enhancer: that add-on only runs on youtube.com and
+twitch.tv and has nothing to do with books.
+
+## Name
+
+"Quire: EPUB Reader", slug `quire-epub-reader`, gecko id
+`quire-epub-reader@c4rcer`, MPL-2.0. A quire is a set of folded sheets, the
+unit a book is sewn from. The slug and the guid both returned 404 on AMO on
+2026-12-21.
+
+## What it does
+
+- **Opens local EPUB files**: the Open EPUB button (a file picker, several
+  files at once) or a file dropped anywhere on Quire's page. One file opens;
+  several are added to the library. The toolbar button opens Quire's page in
+  a tab (or goes to the one already open).
+- **A library on the device**: each book, its cover (a 300 px JPEG made on
+  import) and the place in it are kept in this Firefox. Sorted by last read,
+  date added, title or author; how far each book has been read on its card;
+  "New" on books not opened yet; Remove with two clicks.
+- **Reopens every book where you left off**: the place is the first letter on
+  the page (a node path and offset), so it survives a different window size,
+  text size or font, and a few relayouts in a row do not creep backwards.
+- **Pages**: CSS columns, two side by side on a wide screen. Arrow keys,
+  PageUp/PageDown, Space, the mouse wheel, a click in the outer quarters of the
+  page, a swipe; Home/End for the chapter's first and last page; `[` `]` for
+  chapters. Or one scrolling page per chapter.
+- **Table of contents** from the EPUB 3 nav or the EPUB 2 NCX, with the
+  chapter you are in marked, plus the book's details.
+- **Search** across the whole book, accents and case ignored, across tag
+  boundaries. Results grouped by chapter with the words around them; matches
+  marked on the page with the CSS Custom Highlight API (the book's DOM is not
+  changed).
+- **Display**: light, sepia and dark themes, the book's
+  font or a serif or sans one, text size 70 to 200%, line spacing, margins,
+  alignment, the book's own styles on or off, two pages or one. The settings
+  apply to every book.
+- **Links**: links inside the book go to the place they point at, and Back
+  (Backspace, or the button that appears) returns. Web links open in a new tab.
+- **Open from the web**: "Open EPUB in Quire" on links to `.epub` files (a
+  computer's context menu), or an address pasted on Quire's page. Firefox asks
+  for that one site at that moment. See [Downloading from a site](#downloading-from-a-site).
+- **Fixed-layout books** (picture books, comics) are shown a page at a time,
+  scaled to fit, at the size the book gives in its viewport. **Right-to-left
+  books** turn the other way, arrow keys and clicks included.
+- **What it refuses, and says so**: DRM-protected books (`rights.xml`,
+  `sinf.xml`, or encryption that is not font obfuscation), files that are not
+  EPUB, damaged files, books with nothing to read.
+
+## The book frame
+
+A chapter is shown in `<iframe sandbox="allow-same-origin" srcdoc>` whose own
+CSP is `default-src 'none'; img-src blob: data:; media-src blob:; font-src
+blob: data:; style-src 'unsafe-inline' blob:`. No `allow-scripts`, so nothing
+in a book runs; no network source, so nothing loads from the internet.
+`allow-same-origin` only lets Quire's page lay out and read the frame.
+
+Before a chapter goes in, `lib/chapter.js` cleans it:
+
+- Drops `script`, `iframe`, `frame`, `object`, `embed`, `applet`, `base`,
+  `meta`, `portal`, `noscript`, `template`, `dialog` and links that are not
+  style sheets; strips `on*` attributes, `javascript:` and `vbscript:` URLs,
+  `srcset`, `ping`, `autoplay`, `autofocus` and `target`.
+- Rewrites every picture, font and style sheet of the book to a `blob:` URL
+  (`img`, SVG `image href`/`xlink:href`, CSS `url()` and `@import` inlined,
+  `style` attributes). A remote URL stays remote and is blocked by the CSP.
+- Marks links: `data-quire-href` for a place in the book, `data-quire-ext` for
+  `http`, `https` and `mailto`. Quire handles clicks itself.
+
+The E2E checks that a book with a script, a remote picture, a remote style
+picture, an iframe, an object and a meta refresh sends no request at all.
+
+## Reading the file
+
+No library is vendored. `lib/zip.js` reads the ZIP's central directory
+(ZIP64 too) and inflates entries with `DecompressionStream("deflate-raw")`,
+capped at 256 MB per entry against zip bombs. Names are UTF-8 with a
+windows-1252 fallback, looked up case-insensitively when the exact name is
+missing.
+
+`lib/epub.js` follows `container.xml` to the package (or any `.opf`), then
+reads the metadata (the main title, creators, language, publisher,
+`rendition:layout`), the manifest with its fallback chains, the spine with
+`page-progression-direction`, the cover (cover-image property, `meta
+name="cover"`, the guide, or a file name) and the table of contents. Text is
+decoded by BOM, then the XML declaration or meta charset, then UTF-8.
+Obfuscated fonts are restored: IDPF (SHA-1 of the identifier, first 1040
+bytes) and Adobe (the UUID, first 1024 bytes).
+
+## Storage
+
+| Where | Key | Holds |
+| --- | --- | --- |
+| IndexedDB `quire`, store `files` | book id | `{ id, blob, cover }`: the EPUB file and its cover |
+| `storage.local` | `book:<id>` | title, author, added, opened, the place `{ spine, path, offset, frac }`, progress |
+| `storage.local` | `settings`, `sortBy` | display settings, library order |
+| `storage.local` | `pagesTurned`, `supportNudge` | the count for the one-time thank-you card |
+
+A book's id is the first 16 bytes of its file's SHA-256, so the same file
+opened twice is one book. If Firefox drops the IndexedDB copy, the card says
+"Open file again" and the place is kept.
+
+## Downloading from a site
+
+An extension page can only fetch from a site it has host access to (Firefox
+answers others with a CORS network error), so Quire has
+`optional_host_permissions: ["*://*/*"]` and asks for `*://<host>/*`:
+
+- In the link menu, `permissions.request` is called straight from the click,
+  so Firefox shows its prompt for that host. A yes opens Quire next to the page
+  with `#url=<address>`; Quire downloads with the site's cookies
+  (`credentials: "include"`, so a book behind a sign-in works), refuses an
+  HTML answer, takes the name from Content-Disposition and opens the book.
+- From the field on Quire's page, the request comes from the button's click.
+- A link that forwards to another site without access fails with a hint to
+  download the file and open it.
+- The sites Quire may download from are listed on its page, each with a
+  button that gives the access back (`permissions.remove`).
+
+## Privacy and permissions
+
+- `storage` and `menus` at install, nothing else. No `tabs`, no host access,
+  no content scripts: Quire never reads or changes web pages.
+- Optional: one host at a time, as above, only when the user opens a book from
+  that site.
+- `data_collection_permissions: none`, no remote code, no analytics. The only
+  network requests are the downloads the user asks for.
+- The manifest's CSP for Quire's own pages leaves out
+  `upgrade-insecure-requests` (part of MV3's default) so a book on a plain
+  `http` site downloads, and allows `blob:` and `data:` pictures and fonts for
+  the book frame.
+
+## Firefox facts found on the way
+
+- An extension page without the `tabs` permission sees `tab.url` as an empty
+  string for sites it has no host access to, but `tabs.query({ url })` with
+  its own `moz-extension://` address works, which is how the toolbar button
+  finds Quire's open tab.
+- `fetch(..., { credentials: "include" })` from an extension page sends the
+  site's cookies once the host is granted.
+- With CSS columns, the scroll width of the document leaves out the padding
+  after the last column, so `scrollLeft = page * width` falls short by the
+  margin on a chapter's last page (it showed on Android first). A hidden 1 px
+  marker outside the body, placed at `pages * width - 1`, makes the scroll
+  width whole pages.
+
+## Android
+
+Listed for Firefox for Android too (`gecko_android`, 142.0). Tested by hand on
+the Android emulator (Android 16, x86_64) with Firefox for Android, with a
+debug copy under its own gecko id (`quire-debug@test.local`), driven over adb:
+Quire opens from Firefox's menu under Extensions; Open EPUB brings up
+Android's file picker and a book from Downloads opens; the library keeps it
+and reopens it at the same page after Firefox restarts; taps on the page's
+edges turn pages; the display panel fits the screen. The right-click menu is a
+computer thing; on a phone, paste the address on Quire's page.
+
+## Layout
+
+```
+src/                      everything that ships
+  manifest.json
+  background.js           toolbar button, "Open EPUB in Quire" link menu, its permission request
+  app/                    Quire's page (also the options page): library, reader, panels, support
+  lib/zip.js              ZIP reader on DecompressionStream
+  lib/epub.js             package, spine, table of contents, cover, DRM check, font de-obfuscation
+  lib/chapter.js          parsing and cleaning a chapter, blob URLs, search, node paths
+  lib/reader.js           the book frame: layout, pages, places, links, highlights
+  lib/store.js            IndexedDB files, book records, settings
+  shared/support.*        Ko-fi pill + one-time milestone card (from the template)
+  shared/more-addons.*    "More free add-ons" card + rate link (same file in every add-on)
+  icons/icon.svg
+store-assets/listing.json AMO listing text, category, Ko-fi contributions_url
+store-assets/screenshots/ 1280x800 listing images (made by tests/screenshots.py)
+tests/                    real-Firefox E2E, local test server, fixtures, screenshots
+tests/fixtures/           self-made EPUB 2/3 edge cases (make_fixtures.py) + Project Gutenberg's Alice
+tools/release.py          build / lint / submit / status / contrib / screenshots
+```
+
+## Develop and test
+
+```powershell
+python tools/release.py lint                 # build + web-ext lint the zip (expect 0/0/0)
+python -m pip install selenium pillow        # once, ideally in a venv, for the tests
+python tests/make_fixtures.py                # regenerate the self-made fixtures (deterministic)
+python tests/e2e_firefox.py                  # all four sessions
+python tests/e2e_firefox.py books            # one session by name
+python tests/screenshots.py                  # regenerate store screenshots (needs tests/demo/books)
+```
+
+The screenshots use seven more Project Gutenberg books in the git-ignored
+`tests/demo/books/` (`pg1342`, `pg84`, `pg1661`, `pg2701`, `pg345`, `pg35`,
+`pg1260`), fetched from `https://www.gutenberg.org/ebooks/<n>.epub3.images`.
+
+The E2E installs the extracted built zip in throwaway headless, muted Firefox
+profiles and serves books from `tests/server.py` under made-up host names
+(`network.dns.localDomains`). Never run it against a real profile.
+
+Result on Firefox 147.0.3 (2026-12-22, version 0.1.0): 177 of 177.
+
+| Session | Checks | What it covers |
+| --- | --- | --- |
+| `main` | 112 | Manifest permissions; the toolbar button opens Quire's page and goes back to the open one. Opening an EPUB 3 book with the picker: library record, cover, title. The sandbox: no script runs (inline, `on*`, `javascript:`), no remote picture, style picture, frame, object or refresh is fetched, the book's own pictures, fonts and `@import`ed styles show. Pages: two columns on a wide screen, arrow keys, Space, PageDown, real key presses, the wheel, clicks on the edges, End, the last page scrolled fully into place, chapter to chapter both ways. Links in the book and Back, web links in a new tab. Contents (nested, with the book's details) and the current chapter. Search across chapters, accents and case, matches highlighted. Every display setting, and the place kept through several changes in a row. The place saved as you read and kept after a reload, from the library and in a new tab; the position slider. Obfuscated fonts restored. Ko-fi pill, thank-you card, "More free add-ons". |
+| `books` | 40 | EPUB 2 with an NCX; Project Gutenberg's Alice as EPUB 3 and EPUB 2; a fixed-layout book with an image page; a right-to-left book (keys and clicks reversed); a DRM book, a file that is not an EPUB, an EPUB without a package; several files at once; a dropped file; sorting and two-click Remove; the stored copy gone and the file opened again at the same place. |
+| `link` | 23 | No site access at the start; "Open EPUB in Quire" only on `.epub` links; Firefox's prompt for that one site, no and yes; access held for that site only; the book downloaded once with a GET and kept under its file name; no second prompt; a same-site redirect; a web page, a missing file, a redirect to a site without access; only http and https; the field on Quire's page; Content-Disposition names; a book behind a sign-in (the site's cookie sent); the list of allowed sites and giving one back. |
+| `phone` | 2 | At 360 px nothing sticks out sideways in the library or the reader, and the reader shows one column. |
