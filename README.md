@@ -44,7 +44,8 @@ unit a book is sewn from. The slug and the guid both returned 404 on AMO on
 - **Table of contents** from the EPUB 3 nav or the EPUB 2 NCX, with the
   chapter you are in marked, plus the book's details.
 - **Search** across the whole book, accents and case ignored, across tag
-  boundaries. Results grouped by chapter with the words around them; matches
+  boundaries. Straight and curly quotes, and hyphens and dashes, count as the
+  same; soft hyphens are ignored. Results grouped by chapter with the words around them; matches
   marked on the page with the CSS Custom Highlight API (the book's DOM is not
   changed).
 - **Display**: light, sepia and dark themes, the book's
@@ -135,8 +136,10 @@ answers others with a CORS network error), so Quire has
 
 ## Privacy and permissions
 
-- `storage` and `menus` at install, nothing else. No `tabs`, no host access,
-  no content scripts: Quire never reads or changes web pages.
+- `storage`, `unlimitedStorage` and `menus` at install, nothing else, and none
+  of them shows a warning. Without `unlimitedStorage` the library is
+  best-effort storage, which Firefox may clear when the disk runs low. No
+  `tabs`, no host access, no content scripts: Quire never reads or changes web pages.
 - Optional: one host at a time, as above, only when the user opens a book from
   that site.
 - `data_collection_permissions: none`, no remote code, no analytics. The only
@@ -159,17 +162,69 @@ answers others with a CORS network error), so Quire has
   margin on a chapter's last page (it showed on Android first). A hidden 1 px
   marker outside the body, placed at `pages * width - 1`, makes the scroll
   width whole pages.
+- In right-to-left text the columns run to the left and `scrollLeft` counts
+  down from 0. The page layout forces `direction` on both `html` and `body`,
+  so the two always agree.
+- In a private window an extension page can't write to IndexedDB
+  (`InvalidStateError`), so Quire says that it can't keep books there.
+- The second of two quick clicks (or taps) is a double click to Firefox: it
+  selects the word under it, and the new page may have a link right there. So
+  quick clicks at the page's edge repeat the page turn (`clickTurn` in
+  `lib/reader.js`), and a double click elsewhere still selects a word.
+- Firefox for Android scrolls back to a text field that has the focus when a
+  prompt closes, away from a message shown further up. On a phone the address
+  field gives up the focus when its form is sent.
 
 ## Android
 
 Listed for Firefox for Android too (`gecko_android`, 142.0). Tested by hand on
-the Android emulator (Android 16, x86_64) with Firefox for Android, with a
-debug copy under its own gecko id (`quire-debug@test.local`), driven over adb:
-Quire opens from Firefox's menu under Extensions; Open EPUB brings up
-Android's file picker and a book from Downloads opens; the library keeps it
-and reopens it at the same page after Firefox restarts; taps on the page's
-edges turn pages; the display panel fits the screen. The right-click menu is a
-computer thing; on a phone, paste the address on Quire's page.
+the Android emulator (Android 16, x86_64) with Firefox for Android 162, with a
+debug copy under its own gecko id (`quire-debug@test.local`), driven over adb.
+
+Checked on 2026-12-23 with 0.1.1:
+
+- Quire opens from Firefox's menu under Extensions. The books and the places in
+  them kept by 0.1.0 are still there.
+- Open EPUB brings up Android's file picker, for one file or several at once;
+  a file that is no book and one with DRM are refused with the reason.
+- Swipes, taps on the page's edges (quick ones too), the arrow buttons and the
+  slider turn pages, also across chapters and in right-to-left books. A long
+  press or a double tap in the middle selects a word. Pinching zooms and turns
+  no page.
+- Contents, search, themes, fonts, text size, Scroll, landscape and Android's
+  dark mode, with the place kept; links in a book and the way back; Android's
+  Back button; fixed pages; a damaged chapter; a 3 MB book.
+- A book from a web address: Firefox asks for that one site, both answers work,
+  and the site can be taken off the list again.
+- Remove, sorting, and the add-on list, which shows only the add-ons that exist
+  for Android.
+
+The right-click menu is a computer thing; on a phone, paste the address on
+Quire's page.
+
+## Languages
+
+Quire's own interface is in English. Its AMO listing is written in ten
+languages: English in `store-assets/listing.json`, and German, Spanish, French,
+Italian, Japanese, Polish, Brazilian Portuguese, Russian and Simplified Chinese
+in `store-assets/translations/`. Each says that the interface is in English.
+`python tools/release.py listing --dry-run` checks them all; without
+`--dry-run` it sends them in one write.
+
+## More free add-ons
+
+Quire's page ends with a short list of my other free add-ons. The list is part
+of the add-on (`src/shared/more-addons.js`); nothing is fetched to show it.
+
+- [Tempo](https://addons.mozilla.org/firefox/addon/tempo-video-speed-controller/): speed up or slow down any video, with shortcuts and per-site memory
+- [Forte](https://addons.mozilla.org/firefox/addon/forte-volume-booster-equalizer/): make any site louder, up to 600%, with a 10-band equalizer
+- [YouTube/Twitch Enhancer](https://addons.mozilla.org/firefox/addon/youtube-twitch-enhancer/): block channels, remove Shorts, chat overlay and more for YouTube and Twitch
+- [Prune](https://addons.mozilla.org/firefox/addon/prune-bookmark-cleaner/): find dead links and duplicate bookmarks, and clean up with undo (computer only)
+- [Pipette](https://addons.mozilla.org/firefox/addon/pipette-color-picker/): pick any color on a page and copy it as HEX, RGB or HSL (computer only)
+- [Excerpt](https://addons.mozilla.org/firefox/addon/excerpt-markdown-web-clipper/): clip an article or a selection to clean Markdown
+- [Heron](https://addons.mozilla.org/firefox/addon/heron-website-change-monitor/): get told when a web page, or one part of it, changes
+- [Dustpan](https://addons.mozilla.org/firefox/addon/dustpan-cookie-cleaner/): delete a site's cookies after you close its last tab, except the sites you keep
+- [TalentLedger](https://addons.mozilla.org/firefox/addon/talent-ledger/): track candidates, notes and follow-ups for recruiting, privately, beside LinkedIn (computer only)
 
 ## Layout
 
@@ -186,7 +241,8 @@ src/                      everything that ships
   shared/support.*        Ko-fi pill + one-time milestone card (from the template)
   shared/more-addons.*    "More free add-ons" card + rate link (same file in every add-on)
   icons/icon.svg
-store-assets/listing.json AMO listing text, category, Ko-fi contributions_url
+store-assets/listing.json AMO listing text in English, category, Ko-fi contributions_url
+store-assets/translations/ the listing's name, summary and description in nine more languages
 store-assets/screenshots/ 1280x800 listing images (made by tests/screenshots.py)
 tests/                    real-Firefox E2E, local test server, fixtures, screenshots
 tests/fixtures/           self-made EPUB 2/3 edge cases (make_fixtures.py) + Project Gutenberg's Alice
@@ -199,7 +255,7 @@ tools/release.py          build / lint / submit / status / contrib / screenshots
 python tools/release.py lint                 # build + web-ext lint the zip (expect 0/0/0)
 python -m pip install selenium pillow        # once, ideally in a venv, for the tests
 python tests/make_fixtures.py                # regenerate the self-made fixtures (deterministic)
-python tests/e2e_firefox.py                  # all four sessions
+python tests/e2e_firefox.py                  # all seven sessions
 python tests/e2e_firefox.py books            # one session by name
 python tests/screenshots.py                  # regenerate store screenshots (needs tests/demo/books)
 ```
@@ -212,11 +268,17 @@ The E2E installs the extracted built zip in throwaway headless, muted Firefox
 profiles and serves books from `tests/server.py` under made-up host names
 (`network.dns.localDomains`). Never run it against a real profile.
 
-Result on Firefox 147.0.3 (2026-12-22, version 0.1.0): 177 of 177.
+To save time, `main link`, `books private phone` and `odd turns` can run at the
+same time in three terminals: only `main` and `link` start the test server.
+
+Result on Firefox 147.0.3 (2026-12-23, version 0.1.1): 239 of 239.
 
 | Session | Checks | What it covers |
 | --- | --- | --- |
 | `main` | 112 | Manifest permissions; the toolbar button opens Quire's page and goes back to the open one. Opening an EPUB 3 book with the picker: library record, cover, title. The sandbox: no script runs (inline, `on*`, `javascript:`), no remote picture, style picture, frame, object or refresh is fetched, the book's own pictures, fonts and `@import`ed styles show. Pages: two columns on a wide screen, arrow keys, Space, PageDown, real key presses, the wheel, clicks on the edges, End, the last page scrolled fully into place, chapter to chapter both ways. Links in the book and Back, web links in a new tab. Contents (nested, with the book's details) and the current chapter. Search across chapters, accents and case, matches highlighted. Every display setting, and the place kept through several changes in a row. The place saved as you read and kept after a reload, from the library and in a new tab; the position slider. Obfuscated fonts restored. Ko-fi pill, thank-you card, "More free add-ons". |
 | `books` | 40 | EPUB 2 with an NCX; Project Gutenberg's Alice as EPUB 3 and EPUB 2; a fixed-layout book with an image page; a right-to-left book (keys and clicks reversed); a DRM book, a file that is not an EPUB, an EPUB without a package; several files at once; a dropped file; sorting and two-click Remove; the stored copy gone and the file opened again at the same place. |
-| `link` | 23 | No site access at the start; "Open EPUB in Quire" only on `.epub` links; Firefox's prompt for that one site, no and yes; access held for that site only; the book downloaded once with a GET and kept under its file name; no second prompt; a same-site redirect; a web page, a missing file, a redirect to a site without access; only http and https; the field on Quire's page; Content-Disposition names; a book behind a sign-in (the site's cookie sent); the list of allowed sites and giving one back. |
-| `phone` | 2 | At 360 px nothing sticks out sideways in the library or the reader, and the reader shows one column. |
+| `odd` | 27 | Text that itself runs right to left: every paragraph shown, the last page, the place kept. A book with one fault a chapter: unclosed XHTML, damaged data, an SVG page, names with brackets, print and Kindle styles, `<object>` and `<noscript>`, a wrong UTF-16 label, a file listed twice, a rights.xml without DRM. Search through curly quotes, soft hyphens, separate accents, Korean and ligatures. Backslashes in the ZIP, a ZIP with a password. |
+| `turns` | 31 | A chapter that loads slowly: quick page turns, a new window size, going back. A book that fails to open, one book in two tabs, small touchpad steps, pinch, selection and swipe, the slider, quick clicks at the page's edge and on a cover, a double click on a word, Space and arrow keys on buttons and panels, fixed pages with Scroll chosen, two imports at once, messages that come into view, a download that breaks off, no install warning. |
+| `private` | 2 | In a private window Quire says it can't keep books, and doesn't call a good book damaged. |
+| `link` | 24 | No site access at the start; "Open EPUB in Quire" only on `.epub` links; Firefox's prompt for that one site, no and yes; access held for that site only; the book downloaded once with a GET and kept under its file name; no second prompt; a same-site redirect; a web page, a missing file, a redirect to a site without access; only http and https; the field on Quire's page; Content-Disposition names; a book behind a sign-in (the site's cookie sent); the list of allowed sites and giving one back. |
+| `phone` | 3 | At 360 px nothing sticks out sideways in the library or the reader, and the reader shows one column; the address field gives up the focus on a phone only. |

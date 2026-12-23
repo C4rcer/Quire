@@ -2,7 +2,7 @@
 
   python tests/make_fixtures.py       (once; the files are in the repo)
   python tools/release.py build
-  python tests/e2e_firefox.py [main] [books] [link] [phone]
+  python tests/e2e_firefox.py [main] [books] [odd] [turns] [private] [link] [phone]
 
 Installs the built zip (extracted, by path) as a temporary add-on in throwaway
 headless, muted profiles. Books are opened the way a user opens them: the file
@@ -21,6 +21,13 @@ Sessions (all run when none is named):
           Project Gutenberg editions of Alice, fixed layout, right-to-left,
           DRM and files that are not books, several files at once, a drop,
           remove, a file whose stored copy is gone
+  odd     text that runs right to left, and a book with one fault a chapter
+          (unclosed XHTML, damaged data, an SVG page, print styles, objects,
+          a wrong label, backslashes, a password); search in real-life text
+  turns   a chapter that loads slowly, going back meanwhile, two tabs, the
+          touchpad, fingers, the slider, keys on buttons, fixed pages with
+          Scroll chosen, a broken download
+  private a private window, where Firefox lets nothing be kept
   link    the real link menu and Firefox's real permission prompt (no, then
           yes), the "Open from a link" field, redirects, a site with a
           cookie, wrong answers, and giving a site back
@@ -70,6 +77,12 @@ def open_file(fx, path, timeout=15):
 
 def lib_msg(fx):
     return fx.js("const m = document.getElementById('libMsg'); return m.hidden ? '' : m.textContent;")
+
+
+def msg_in_view(fx):
+    """Is the library's message between the top bar and the bottom of the window?"""
+    return fx.js("""const m = document.getElementById('libMsg').getBoundingClientRect(), t = document.querySelector('.topbar').getBoundingClientRect();
+      return m.height > 0 && m.top >= t.bottom && m.bottom <= innerHeight;""")
 
 
 def to_library(fx):
@@ -178,7 +191,7 @@ def session_main(unpacked):
         man = json.loads((Path(unpacked) / "manifest.json").read_text(encoding="utf-8"))
         gecko = man["browser_specific_settings"]["gecko"]
         check("permissions at install: storage and menus only, no site access",
-              man["permissions"] == ["storage", "menus"] and "host_permissions" not in man and "<all_urls>" not in json.dumps(man),
+              man["permissions"] == ["storage", "unlimitedStorage", "menus"] and "host_permissions" not in man and "<all_urls>" not in json.dumps(man),
               man["permissions"])
         check("site access is optional, asked one site at a time", man.get("optional_host_permissions") == ["*://*/*"])
         check("no data collected (data_collection_permissions: none)", gecko["data_collection_permissions"] == {"required": ["none"]})
@@ -835,6 +848,13 @@ def session_link(unpacked):
         check("only http and https links are taken", "https://" in lib_msg(fx), lib_msg(fx))
         from_field(f"{OTHER}/fixtures/second-book.epub", answer=False)
         check("a new site from the field: Firefox asks; no means no", "without your permission" in lib_msg(fx) and "*://other.quire.test/*" not in origins(fx), lib_msg(fx))
+        fx.d.set_window_size(520, 560)
+        time.sleep(0.4)
+        fx.js("document.getElementById('linkUrl').scrollIntoView({ block: 'center' });")
+        from_field(f"{OTHER}/fixtures/second-book.epub", answer=False)
+        time.sleep(0.6)
+        check("in a small window that answer is in view, and the address field keeps the focus", msg_in_view(fx) and fx.js("return document.activeElement.id") in ("linkUrl", "linkGo"), [lib_msg(fx), fx.js("return document.activeElement.id")])
+        fx.d.set_window_size(1280, 900)
         from_field(f"{OTHER}/fixtures/second-book.epub", answer=True)
         check("yes: the book downloads and opens", fx.js("return document.getElementById('bookTitle').textContent") == "A Second Book")
         fx.open_app()
@@ -862,6 +882,9 @@ def session_link(unpacked):
 # ================================================================== phone
 
 def session_phone(unpacked):
+    page = (unpacked / "app/app.html").read_text(encoding="utf-8")
+    (unpacked / "app/as-phone.js").write_text("browser.runtime.getPlatformInfo = async () => ({ os: 'android' });", encoding="utf-8")
+    (unpacked / "app/as-phone.html").write_text(page.replace("  <script ", '  <script src="as-phone.js"></script>\n  <script ', 1), encoding="utf-8")
     fx = Fx(unpacked)
     try:
         fx.open_app()
@@ -880,11 +903,392 @@ def session_phone(unpacked):
 
         check("at a phone's width (360 px) nothing sticks out sideways: library and reader", all(fits(m) for m in out.values()), out)
         check("the reader shows one column on a phone", out["reader"].get("bookCol") and float(out["reader"]["bookCol"][:-2]) > 250, out["reader"])
+
+        # Firefox for Android scrolls back to a field that has the focus when its keyboard or a prompt closes.
+        focus = {}
+        for name in ("app", "as-phone"):
+            fx.d.get(fx.js("return location.origin") + f"/app/{name}.html")
+            fx.ready()
+            fx.d.find_element(By.ID, "linkUrl").send_keys("ftp://example.com/book.epub" + Keys.ENTER)
+            wait(lambda: "https://" in lib_msg(fx), 5)
+            focus[name] = [fx.js("return document.documentElement.classList.contains('android')"), fx.js("return document.activeElement.id"), "https://" in lib_msg(fx)]
+        check("Enter in the address field puts the keyboard away on a phone, and only there", focus == {"app": [False, "linkUrl", True], "as-phone": [True, "", True]}, focus)
     finally:
         fx.quit()
 
 
-SESSIONS = {"main": session_main, "books": session_books, "link": session_link, "phone": session_phone}
+# ==================================================================== odd
+
+def next_page(fx, key="ArrowRight"):
+    fx.key(key)
+    time.sleep(0.45)
+
+
+# Put into the unpacked copy of the add-on only: makes Quire's own page slow, or fail, when a test asks for it.
+HOOK = """import { Reader } from "/lib/reader.js";
+const on = document.documentElement.dataset;
+const { settle, open } = Reader.prototype;
+Reader.prototype.settle = async function (t) { if (on.slow) await new Promise((r) => setTimeout(r, Number(on.slow))); on.settled = String(Number(on.settled || 0) + 1); return settle.call(this, t); };
+Reader.prototype.open = async function (...a) { if (on.fail) { delete on.fail; throw new Error("test"); } return open.apply(this, a); };
+const real = window.fetch;
+window.fetch = async (...a) => (on.breaks ? { ok: true, status: 200, url: a[0], headers: new Headers(), blob: () => Promise.reject(new TypeError("network")) } : real(...a));
+const into = Element.prototype.scrollIntoView;
+Element.prototype.scrollIntoView = function (...a) { if (this.id === "libMsg") on.pulls = String(Number(on.pulls || 0) + 1); return into.apply(this, a); };
+on.hooked = "1";
+"""
+
+
+def hook(fx):
+    fx.js("const s = document.createElement('script'); s.type = 'module'; s.src = '/hook.js'; document.head.append(s);")
+    return wait(lambda: fx.js("return document.documentElement.dataset.hooked === '1'"), 5)
+
+
+def slow(fx, ms):
+    """Make every chapter take `ms` longer to be put in place, as one with many pictures does."""
+    fx.js("document.documentElement.dataset.slow = arguments[0];", str(ms or ""))
+
+
+def session_odd(unpacked):
+    fx = Fx(unpacked)
+    try:
+        # --------------------------------------------- right-to-left text
+        fx.open_app()
+        open_file(fx, FIX / "quire-arabic.epub")
+        time.sleep(0.4)
+        seen = []
+        pages = fx.js("return document.getElementById('where').textContent")
+        n = int(pages.split(" of ")[1].split()[0])
+        shown = lambda: fx.frame("""const w = doc.documentElement.clientWidth;
+          return [...doc.querySelectorAll('p[id]')].filter((p) => [...p.getClientRects()].some((r) => r.left >= 0 && r.right <= w && r.width > 0)).map((p) => p.id);""")  # noqa: E731
+        seen += shown()
+        check("a chapter in Arabic has more than one page and begins with its first line", n > 1 and "p100" in seen, pages)
+        for _ in range(n - 1):
+            next_page(fx, "ArrowLeft")
+            seen += shown()
+        check("Left goes forward, and every paragraph of the chapter is shown on some page", sorted(set(seen)) == [f"p1{i:02}" for i in range(40)], sorted(set(seen)))
+        check("the last page is reached exactly", fx.where()["page"] == n - 1 and abs(abs(fx.where()["left"]) - (n - 1) * fx.where()["w"]) < 2, fx.where())
+        pos = shown()
+        to_library(fx)
+        fx.d.find_element(By.CSS_SELECTOR, ".book-open").click()
+        wait(lambda: fx.where()["view"] == "reader" and fx.ready(), 8)
+        check("its place is kept", fx.where()["page"] == n - 1 and shown() == pos, fx.where())
+        next_page(fx, "ArrowLeft")
+        check("and the next page after the last is the next chapter", "p200" in shown(), shown())
+
+        # ------------------------------------------------- careless books
+        to_library(fx)
+        open_file(fx, FIX / "quire-odd.epub")
+        check("a rights.xml without any encryption does not stop a book from opening", fx.where()["view"] == "reader", lib_msg(fx))
+        check("XHTML with <title/> and a bare & still shows its text", fx.frame("return [doc.getElementById('u1'), doc.getElementById('u2')].every((e) => e && e.getClientRects().length)"))
+        check("and an empty <a/> does not turn the text after it into a link", fx.frame("return !doc.getElementById('u1').closest('a') && !doc.getElementById('u2').closest('#gap')"))
+        labels = fx.js("return [...document.querySelectorAll('#tocList a')].map((a) => a.textContent);")
+        check("a contents entry whose link is inside another tag is listed", labels == ["Unclosed", "Style"], labels)
+        check("a file listed twice in the reading order opens at its first place", fx.where()["chap"] == "Unclosed" and fx.api(
+            "const { openBook } = await import('/lib/epub.js'); const s = await import('/lib/store.js'); const f = await s.getFile(location.hash.slice(6)); return (await openBook(f.blob)).spineIndexOf('unclosed.xhtml');") == 0)
+        next_page(fx)
+        check("a damaged chapter says so", "damaged" in fx.frame("return doc.body.textContent"), fx.frame("return doc.body.textContent"))
+        next_page(fx)
+        svg = fx.frame("""const i = doc.getElementById('inner'); if (!i) return null; const r = doc.querySelector('svg').getBoundingClientRect();
+          return { href: i.getAttributeNS('http://www.w3.org/1999/xlink', 'href'), h: r.height, fh: f.clientHeight, pic: i.getBoundingClientRect().height };""")
+        check("and the book goes on: an SVG page is shown whole, with its picture",
+              svg and svg["href"].startswith("blob:") and abs(svg["h"] - svg["fh"]) < 2 and abs(svg["pic"] - svg["fh"] * 0.75) < 3, svg)
+        fx.frame("doc.getElementById('tap').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));")
+        wait(lambda: fx.frame("return !!doc.getElementById('quote')"), 4)
+        check("a link in an SVG page works", fx.frame("return !!doc.getElementById('quote')"))
+        check("a picture whose name has brackets loads from a style sheet", (frame_style(fx, "#bracket", "backgroundImage") or "").startswith('url("blob:'), frame_style(fx, "#bracket", "backgroundImage"))
+        check("also from an imported one", (frame_style(fx, "#imported", "backgroundImage") or "").startswith('url("blob:'), frame_style(fx, "#imported", "backgroundImage"))
+        check("styles for print and for Kindle are left out", frame_style(fx, "#printed", "display") == "block")
+        check("a picture given as an <object> is shown", fx.frame("const i = doc.getElementById('obj'); return i.localName === 'img' && i.naturalWidth === 60 && i.alt === 'A red square'"))
+        check("what stands inside another <object> or <noscript> is shown", fx.frame("return ['fallback', 'noscript'].every((id) => doc.getElementById(id) && doc.getElementById(id).getClientRects().length)"))
+        tabs = len(fx.tabs())
+        fx.frame("doc.getElementById('forged').click();")
+        time.sleep(0.4)
+        check("a book can't mark a link as leading outside by itself", len(fx.tabs()) == tabs and not fx.frame("return doc.getElementById('forged').hasAttribute('data-quire-ext')"))
+        r = search(fx, "wasn't")
+        check("search finds wasn't printed with a curly quote", r["info"].startswith("1 ") and r["hits"][0].startswith("Once she said it wasn"), r)
+        r = search(fx, "hyphenation")
+        check("and a word with soft hyphens inside", r["info"].startswith("1 "), r["info"])
+        r = search(fx, "caf\u00e9 sign")
+        check("and an accent written as a character of its own", r["info"].startswith("1 "), r["info"])
+        r = search(fx, "semaphore")
+        check("and words in an SVG page", r["info"].startswith("1 "), r["info"])
+        fold = fx.api("""const { findIn } = await import('/lib/chapter.js'); const t = (...c) => String.fromCodePoint(...c);
+          const n = (text, q) => findIn([{ data: text }], q).map((h) => h.match);
+          return [n(t(0xd55c, 0xad6d), t(0xd558)).length, n(t(0xd55c, 0xad6d), t(0xad6d)).length, n('ab  c' + t(0xfb01) + 'n', 'c fin').length, n('ab c' + t(0xfb01) + 'n', 'cfin').length, n('x' + t(0x1f600) + 'y z', 'y Z')];""")
+        check("Korean, ligatures and emoji keep their places", fold == [0, 1, 0, 1, ["y z"]], fold)
+        fx.key("Escape")
+        fx.key("]")
+        wait(lambda: fx.frame("return !!doc.getElementById('label')"), 4)
+        check("a UTF-8 file labelled UTF-16 is read as UTF-8", fx.frame("const l = doc.getElementById('label'); return l && l.textContent") == "Saved in UTF-8, labelled otherwise.")
+        to_library(fx)
+        open_file(fx, FIX / "quire-backslash.epub")
+        check("a ZIP with backslashes in its names opens", fx.where()["view"] == "reader" and chapter_of(fx) == "Only chapter", lib_msg(fx))
+        to_library(fx)
+        open_file(fx, FIX / "quire-password.epub")
+        check("a ZIP with a password is called locked, not damaged", "password" in lib_msg(fx), lib_msg(fx))
+    finally:
+        fx.quit()
+
+
+# ================================================================== turns
+
+def session_turns(unpacked):
+    (unpacked / "hook.js").write_text(HOOK, encoding="utf-8")
+    fx = Fx(unpacked, prefs={"dom.w3c_touch_events.enabled": 1})
+    try:
+        fx.open_app()
+        check("(the test's own hook is in the page)", hook(fx))
+        open_file(fx, EPUB3)
+        bid = sha256(EPUB3)
+        chapters = lambda: fx.api("const b = (await browser.storage.local.get('book:' + arguments[0]))['book:' + arguments[0]]; return b.pos;", bid)  # noqa: E731
+
+        # ------------------------------------ while a chapter is loading
+        fx.key("End")
+        time.sleep(0.6)
+        first = chapters()["spine"]
+        slow(fx, 700)
+        fx.key("ArrowRight")
+        time.sleep(0.25)
+        fx.key("ArrowRight")
+        time.sleep(2.4)
+        check("two quick turns at the end of a chapter do not jump over the next one", chapters()["spine"] == first + 1, [first, chapters()])
+        slow(fx, 0)
+        fx.key("[")
+        time.sleep(0.5)
+        fx.key("Home")
+        fx.js("location.hash = ''")
+        wait(lambda: fx.where()["view"] == "library", 5)
+
+        fx.d.find_element(By.CSS_SELECTOR, ".book-open").click()
+        wait(lambda: fx.where()["view"] == "reader" and fx.ready(), 8)
+        toc_click(fx, fx.js("return document.querySelector('#tocList a').textContent.trim()"))
+        fx.key("Escape")
+        for _ in range(4):
+            next_page(fx)
+        time.sleep(0.6)
+        before = chapters()
+        to_library(fx)
+        slow(fx, 900)
+        fx.d.find_element(By.CSS_SELECTOR, ".book-open").click()
+        time.sleep(0.4)
+        fx.d.set_window_size(1180, 860)
+        wait(lambda: fx.where()["view"] == "reader" and fx.ready(), 8)
+        time.sleep(0.8)
+        after = chapters()
+        fx.d.set_window_size(1280, 900)
+        time.sleep(0.4)
+        check("a place saved mid-chapter survives a change of the window's size while the chapter loads",
+              before["offset"] + len(before["path"]) > 0 and (after["spine"], after["path"], after["offset"]) == (before["spine"], before["path"], before["offset"]), [before, after])
+
+        to_library(fx)
+        fx.d.find_element(By.CSS_SELECTOR, ".book-open").click()
+        time.sleep(0.35)
+        fx.js("location.hash = ''")
+        time.sleep(2.2)
+        w = fx.where()
+        check("going back while a book opens stays in the library, and keeps the place",
+              w["view"] == "library" and fx.js("return document.title") == "Quire" and chapters()["path"] == before["path"], [w, chapters()])
+        slow(fx, 0)
+
+        # -------------------------------------------- a book that fails
+        fx.js("document.documentElement.dataset.fail = '1';")
+        fx.d.find_element(By.CSS_SELECTOR, ".book-open").click()
+        wait(lambda: "damaged" in lib_msg(fx), 5)
+        check("when a book fails to open, the library is back with a message", fx.where()["view"] == "library" and "damaged" in lib_msg(fx) and fx.where()["hash"] == "")
+        fx.d.find_element(By.CSS_SELECTOR, ".book-open").click()
+        wait(lambda: fx.where()["view"] == "reader" and fx.ready(), 8)
+        check("and the same book can be opened again", fx.where()["view"] == "reader")
+
+        # ------------------------------------------- one book, two tabs
+        time.sleep(0.6)
+        fx.api("const k = 'book:' + arguments[0]; const b = (await browser.storage.local.get(k))[k]; b.pos.frac = 0.123; await browser.storage.local.set({ [k]: b });", bid)
+        fx.js("window.dispatchEvent(new Event('pagehide'));")
+        time.sleep(0.4)
+        check("a tab where nothing moved does not write its place over a newer one", chapters()["frac"] == 0.123, chapters())
+
+        # --------------------------------------------- wheel and fingers
+        p = fx.where()["page"]
+        time.sleep(0.8)
+        for _ in range(4):
+            fx.frame("doc.body.dispatchEvent(new win.WheelEvent('wheel', { deltaY: 14, bubbles: true, cancelable: true }));")
+            time.sleep(0.08)
+        time.sleep(0.4)
+        check("small steps of a touchpad add up to one page", fx.where()["page"] == p + 1, [p, fx.where()])
+        p = fx.where()["page"]
+        swipe = """const at = (x) => new win.Touch({ identifier: 1, target: doc.body, clientX: x, clientY: 200 });
+          const other = new win.Touch({ identifier: 2, target: doc.body, clientX: 500, clientY: 300 });
+          const send = (type, now, changed) => doc.body.dispatchEvent(new win.TouchEvent(type, { touches: now, changedTouches: changed, bubbles: true, cancelable: true }));
+          send('touchstart', arguments[0] ? [at(400), other] : [at(400)], [at(400)]); send('touchend', [], [at(200)]);"""
+        fx.frame(swipe, True)
+        time.sleep(0.4)
+        check("a pinch with two fingers turns no page", fx.where()["page"] == p)
+        fx.frame("const r = doc.createRange(); r.selectNodeContents(doc.querySelector('p')); win.getSelection().removeAllRanges(); win.getSelection().addRange(r);")
+        fx.frame(swipe, False)
+        time.sleep(0.4)
+        check("nor does dragging out a selection", fx.where()["page"] == p)
+        fx.frame("win.getSelection().removeAllRanges();")
+        fx.frame(swipe, False)
+        time.sleep(0.4)
+        check("a swipe with one finger does", fx.where()["page"] == p + 1, [p, fx.where()])
+
+        # --------------------------------------------------------- slider
+        p = fx.where()["page"]
+        fx.js("document.getElementById('scrub').dispatchEvent(new Event('change'));")
+        time.sleep(0.5)
+        check("letting the slider go where it stands stays on the page", fx.where()["page"] == p, [p, fx.where()])
+
+        # -------------------------------------------------- quick clicks
+        frame_el = fx.d.find_element(By.ID, "page")
+        on_text = """const w = doc.documentElement.clientWidth, h = doc.documentElement.clientHeight;
+          for (const el of doc.querySelectorAll('p')) { if (el.querySelector('a')) continue; const r = doc.createRange(); r.selectNodeContents(el);
+            for (const b of r.getClientRects()) { const x = Math.max(b.left + 24, w * arguments[0]);
+              if (b.top > h * 0.3 && b.bottom < h * 0.7 && x < Math.min(b.right - 24, w * arguments[1])) return [Math.round(x - w / 2), Math.round((b.top + b.bottom) / 2 - h / 2)]; } }
+          return null;"""
+        chosen = lambda: fx.frame("return win.getSelection().toString();")  # noqa: E731
+        twice = lambda at: ActionChains(fx.d).move_to_element_with_offset(frame_el, *at).double_click().perform()  # noqa: E731
+        fx.key("Home")
+        time.sleep(0.6)
+        p = fx.where()["page"]
+        twice(fx.frame(on_text, 0.78, 0.98))
+        time.sleep(0.8)
+        check("two quick clicks at the page's edge turn two pages and select no word", fx.where()["page"] == p + 2 and chosen() == "", [p, fx.where(), chosen()])
+        twice(fx.frame(on_text, 0.02, 0.22))
+        time.sleep(0.8)
+        check("and two at the other edge turn two pages back", fx.where()["page"] == p and chosen() == "", [p, fx.where(), chosen()])
+        link = fx.frame("""const b = doc.getElementById('toSection').getClientRects()[0], w = doc.documentElement.clientWidth, h = doc.documentElement.clientHeight;
+          return [Math.round((b.left + b.right) / 2 - w / 2), Math.round((b.top + b.bottom) / 2 - h / 2), (b.left + b.right) / 2 / w];""")
+        fx.key("ArrowRight")
+        time.sleep(0.6)
+        from_page = fx.where()["page"]
+        twice(link[:2])
+        time.sleep(1.0)
+        check("a quick second click follows no link that the new page brought under the pointer", link[2] < 0.25 and from_page == 1 and fx.where()["chap"] == "Cover" and chosen() == "", [link, from_page, fx.where(), chosen()])
+        toc_click(fx, "Chapter One: The Lighthouse")
+        fx.key("Escape")
+        time.sleep(0.6)
+        p = fx.where()["page"]
+        twice(fx.frame(on_text, 0.3, 0.7))
+        time.sleep(0.5)
+        check("a double click in the middle still selects a word and turns no page", fx.where()["page"] == p and len(chosen().strip()) > 1, [p, fx.where(), chosen()])
+        fx.frame("win.getSelection().removeAllRanges();")
+
+        fx.key("ArrowRight")
+        time.sleep(0.6)
+        p = fx.where()["page"]
+        to_library(fx)
+        time.sleep(0.4)
+        ActionChains(fx.d).move_to_element(fx.d.find_element(By.CSS_SELECTOR, ".book-open")).click().pause(0.2).click().perform()
+        wait(lambda: fx.where()["view"] == "reader" and fx.ready(), 8)
+        time.sleep(0.6)
+        check("a double click on a cover opens the book where it was, with no word selected", p > 0 and fx.where()["page"] == p and chosen() == "", [p, fx.where(), chosen()])
+
+        # ----------------------------------------------- keys on buttons
+        fx.js("document.getElementById('tocBtn').focus();")
+        ActionChains(fx.d).send_keys(" ").perform()
+        time.sleep(0.4)
+        check("Space on the Contents button opens the contents and turns no page", not fx.js("return document.getElementById('tocPanel').hidden") and fx.where()["page"] == p, fx.where())
+        fx.js("document.querySelector('#tocList a').focus();")
+        ActionChains(fx.d).send_keys(Keys.ARROW_DOWN).perform()
+        time.sleep(0.4)
+        check("the Down arrow in an open panel turns no page", fx.where()["page"] == p)
+        fx.key("Escape")
+
+        # --------------------------------------- a fixed page in Scroll
+        to_library(fx)
+        n = fx.api("return (await browser.storage.local.get('pagesTurned')).pagesTurned || 0;")
+        check("pages turned are counted when the book is closed", n > 0 and n % 10 != 0 or n >= 11, n)
+        open_file(fx, FIX / "quire-fixed.epub")
+        set_display(fx, "layout", "scroll")
+        fx.key("Escape")
+        time.sleep(0.4)
+        fx.frame("doc.body.dispatchEvent(new win.WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true }));")
+        time.sleep(0.5)
+        check("with Scroll chosen, the wheel still turns fixed pages", fx.where()["text"].startswith("2 of 3"), fx.where()["text"])
+        fx.key("ArrowDown")
+        time.sleep(0.5)
+        check("and so does the Down arrow", fx.where()["text"].startswith("3 of 3"), fx.where()["text"])
+        fx.js("location.reload()")
+        time.sleep(0.5)
+        fx.ready()
+        check("a book can open on a picture page with Scroll chosen", fx.where()["view"] == "reader" and fx.where()["text"].startswith("3 of 3"), [fx.where(), lib_msg(fx)])
+        r = fx.api("""const { Reader } = await import('/lib/reader.js'); const { openBook } = await import('/lib/epub.js'); const s = await import('/lib/store.js');
+          const f = document.createElement('iframe'); f.srcdoc = document.getElementById('page').srcdoc; f.setAttribute('sandbox', 'allow-same-origin'); document.body.append(f);
+          const r = new Reader(f); const b = await openBook((await s.getFile(location.hash.slice(6))).blob);
+          await r.open(b, { ...s.DEFAULTS }, null); const p = r.pageOfHash('box1'); f.remove(); return p;""")
+        check("a contents entry inside a fixed first page is on page 1", r == 0, r)
+        set_display(fx, "layout", "pages")
+
+        # --------------------------------------------------- two at once
+        to_library(fx)
+        fx.upload(FIX / "quire-rtl.epub")
+        fx.upload(FIX / "second-book.epub")
+        wait(lambda: len(fx.books()) == 4, 8)
+        check("a file chosen while another is being added is added too", len(fx.books()) == 4, [b["title"] for b in fx.books().values()])
+        time.sleep(0.8)
+
+        # --------------------------------------------- where messages show
+        fx.open_app()
+        hook(fx)
+        fx.d.set_window_size(520, 560)
+        time.sleep(0.4)
+        fx.js("document.getElementById('linkUrl').scrollIntoView({ block: 'center' });")
+        far = fx.js("return document.getElementById('shelf').getBoundingClientRect().top;")
+        fx.d.find_element(By.ID, "linkUrl").send_keys("ftp://example.com/book.epub")
+        fx.d.find_element(By.ID, "linkGo").click()
+        time.sleep(0.4)
+        check("a message for someone far down the page comes into view", far < -100 and "https://" in lib_msg(fx) and msg_in_view(fx), [far, lib_msg(fx)])
+        fx.js("window.scrollTo(0, document.documentElement.scrollHeight); document.documentElement.dataset.pulls = '0';")
+        fx.d.find_element(By.ID, "file").send_keys(f"{FIX / 'not-an-epub.epub'}\n{FIX / 'quire-drm.epub'}")
+        wait(lambda: "DRM" in lib_msg(fx), 8)
+        time.sleep(0.4)
+        lines = fx.js("return document.getElementById('libMsg').innerText.split('\\n');")
+        check("two files that can't be opened get a line each, in view", len(lines) == 2 and lines[0].startswith("not-an-epub.epub:") and lines[1].startswith("quire-drm.epub:") and msg_in_view(fx), lines)
+        pulls = fx.js("return document.documentElement.dataset.pulls;")
+        check("adding files moves the page for the first message and the result, not for every file", pulls == "2", pulls)
+        fx.d.set_window_size(1280, 900)
+
+        # ---------------------------------------- a download that breaks
+        fx.open_app()
+        hook(fx)
+        fx.js("document.documentElement.dataset.breaks = '1';")
+        fx.d.find_element(By.ID, "linkUrl").send_keys(f"{BOOKS}/fixtures/second-book.epub")
+        fx.d.find_element(By.ID, "linkGo").click()
+        wait(lambda: "broke off" in lib_msg(fx), 6)
+        check("a download that breaks off says so", "broke off" in lib_msg(fx), lib_msg(fx))
+        check("Firefox was asked to keep the library when disk space runs low", "unlimitedStorage" in fx.api("return (await browser.permissions.getAll()).permissions"))
+        fmt = fx.chrome("""const { ExtensionData } = ChromeUtils.importESModule("resource://gre/modules/Extension.sys.mjs");
+          const r = (p) => JSON.stringify(ExtensionData.formatPermissionStrings({ permissions: { permissions: p, origins: [], data_collection: [] }, optionalPermissions: { permissions: [], origins: [], data_collection: [] }, appName: "Firefox" }).msgs);
+          return [r(["storage", "unlimitedStorage", "menus"]), r(["bookmarks"])];""")
+        check("and none of the permissions adds a warning at install", fmt[0] == "[]" and fmt[1] != "[]", fmt)
+    finally:
+        fx.quit()
+
+
+# ================================================================ private
+
+def session_private(unpacked):
+    fx = Fx(unpacked)
+    try:
+        fx.d.get("about:blank")
+        fx.chrome("""const { ExtensionPermissions } = ChromeUtils.importESModule("resource://gre/modules/ExtensionPermissions.sys.mjs");
+          const { AddonManager } = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs"); const id = arguments[0];
+          (async () => { await ExtensionPermissions.add(id, { permissions: ["internal:privateBrowsingAllowed"], origins: [] });
+            const a = await AddonManager.getAddonByID(id); await a.disable(); await a.enable(); await new Promise((r) => window.setTimeout(r, 1200));
+            window.OpenBrowserWindow({ private: true }); })();""", "quire-epub-reader@c4rcer")
+        wait(lambda: len(fx.d.window_handles) > 1, 12)
+        time.sleep(1.0)
+        fx.d.switch_to.window([h for h in fx.d.window_handles if h != fx.main][-1])
+        fx.open_app()
+        check("in a private window Quire says at once that it can't keep books there", "private window" in lib_msg(fx), lib_msg(fx))
+        fx.upload(EPUB3)
+        time.sleep(1.5)
+        check("and does not call a good book damaged", "private window" in lib_msg(fx) and not fx.books(), lib_msg(fx))
+    finally:
+        fx.quit()
+
+
+SESSIONS = {"main": session_main, "books": session_books, "odd": session_odd, "turns": session_turns, "private": session_private,
+            "link": session_link, "phone": session_phone}
 
 
 def main():
@@ -892,7 +1296,8 @@ def main():
     unpacked = Path(tempfile.mkdtemp(prefix="quire-e2e-"))
     with zipfile.ZipFile(latest_zip()) as z:
         z.extractall(unpacked)
-    httpd = server.start(PORT)
+    # Only these sessions fetch anything, so the others can run at the same time in a second process.
+    httpd = server.start(PORT) if {"main", "link"} & set(names) else None
     try:
         for name in names:
             print(f"\n=== {name}", flush=True)
@@ -905,7 +1310,8 @@ def main():
                 check(f"{name}: session ran to the end", False, repr(e)[:300])
             print(f"--- {name}: {sum(1 for _, ok in results[n:] if ok)}/{len(results) - n}", flush=True)
     finally:
-        httpd.shutdown()
+        if httpd:
+            httpd.shutdown()
         shutil.rmtree(unpacked, ignore_errors=True)
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)}/{len(results)} passed")

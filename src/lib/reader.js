@@ -7,6 +7,8 @@
 import { parseChapter, prepareChapter, bodyOf, textNodes, nodePath, nodeAt } from "./chapter.js";
 import { NS } from "./epub.js";
 
+const SVG_TYPE = "image/svg+xml";
+
 const THEMES = {
   light: { bg: "#ffffff", fg: "#1d1d1f", link: "#0b57d0", dark: false },
   sepia: { bg: "#f6efdf", fg: "#4a3b28", link: "#8a4b12", dark: false },
@@ -20,6 +22,14 @@ const MARGINS = { small: 0.035, medium: 0.07, large: 0.12 };
 
 export function themeColors(name) {
   return THEMES[name] || THEMES.light;
+}
+
+/** An empty page holding one element, for a picture or a notice. */
+function page(cls, tag) {
+  const doc = new DOMParser().parseFromString("<!DOCTYPE html><html><head></head><body></body></html>", "text/html");
+  doc.body.className = cls;
+  doc.body.append(doc.createElement(tag));
+  return doc;
 }
 
 function wait(ms) {
@@ -39,8 +49,12 @@ export class Reader {
     this.nodesCache = null;
     this.token = 0;
     this.history = [];
-    this.wheelAt = 0;
+    this.busy = null; // a promise while a chapter is being put in place
+    this.rtlText = null; // does the chapter's text run right to left? null: not looked at yet
+    this.wheelTurn = 0; // when the wheel last turned a page
+    this.wheelLast = 0; // when it last moved
     this.wheelSum = 0;
+    this.clickTurn = null; // what the last click did, if it turned a page
     this.ready = this.whenFrameReady();
     this.resizeObs = new ResizeObserver(() => this.onResize());
     this.resizeObs.observe(frame);
@@ -70,8 +84,24 @@ export class Reader {
     return this.frame.contentWindow;
   }
 
+  /** One picture or one fixed page, shown whole: nothing in it to scroll or to break into pages. */
+  get single() {
+    return !!this.item && (this.item.fixed || this.item.type.startsWith("image/"));
+  }
+
+  /** Is the chapter shown as one long column to scroll through? */
+  get scrolls() {
+    return this.settings.layout === "scroll" && !this.single;
+  }
+
+  /** Does the next page lie to the left? */
+  get rtl() {
+    return !!(this.book && this.book.rtl) || this.rtlText === true;
+  }
+
   async open(book, settings, pos) {
     await this.ready;
+    this.clickTurn = () => {}; // so that the second half of a double click on the cover does nothing here
     this.book = book;
     this.settings = settings;
     this.history = [];
@@ -87,6 +117,9 @@ export class Reader {
     this.body = null;
     this.nodesCache = null;
     this.spine = -1;
+    this.item = null;
+    clearTimeout(this.scrollTimer);
+    clearTimeout(this.resizeTimer);
     const d = this.doc;
     if (d && d.body) {
       d.querySelectorAll("style[data-book]").forEach((s) => s.remove());
@@ -103,6 +136,8 @@ export class Reader {
     if (!d || d.quireBound) return;
     d.quireBound = true;
     d.addEventListener("click", (e) => this.onClick(e), true);
+    // Without this, Firefox selects a word at the second of two quick clicks.
+    d.addEventListener("mousedown", (e) => { if (e.detail > 1 && this.clickTurn) e.preventDefault(); }, true);
     d.addEventListener("auxclick", (e) => this.onClick(e), true);
     d.addEventListener("keydown", (e) => this.hooks.onKey && this.hooks.onKey(e));
     d.addEventListener("wheel", (e) => this.onWheel(e), { passive: false });
@@ -113,7 +148,8 @@ export class Reader {
     let touch = null;
     d.addEventListener("touchstart", (e) => {
       const t = e.changedTouches[0];
-      touch = t ? { x: t.clientX, y: t.clientY, at: Date.now() } : null;
+      // Two fingers are a pinch, not a swipe.
+      touch = t && e.touches.length === 1 ? { x: t.clientX, y: t.clientY } : null;
     }, { passive: true });
     d.addEventListener("touchend", (e) => {
       const t = e.changedTouches[0];
@@ -121,15 +157,28 @@ export class Reader {
       const dx = t.clientX - touch.x;
       const dy = t.clientY - touch.y;
       touch = null;
-      if (this.settings.layout === "pages" && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      if (!this.book || !this.item || this.scrolls || this.selecting()) return;
+      if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
         this.swiped = Date.now();
-        if ((dx < 0) !== !!this.book.rtl) this.next();
+        if ((dx < 0) !== this.rtl) this.next();
         else this.prev();
       }
     }, { passive: true });
   }
 
+  selecting() {
+    const sel = this.win.getSelection();
+    return !!sel && !sel.isCollapsed;
+  }
+
   onClick(e) {
+    // Quick clicks at the page's edge turn a page each, also when the new page has a link under the pointer.
+    if (e.type === "click" && e.button === 0 && e.detail > 1 && this.clickTurn) {
+      e.preventDefault();
+      this.clickTurn();
+      return;
+    }
+    this.clickTurn = null;
     const a = e.target.closest ? e.target.closest("a, area") : null;
     if (a) {
       e.preventDefault();
@@ -142,31 +191,32 @@ export class Reader {
     }
     if (e.type !== "click" || e.button !== 0) return;
     if (this.swiped && Date.now() - this.swiped < 400) return;
-    const sel = this.win.getSelection();
-    if (sel && !sel.isCollapsed) return;
+    if (!this.book || !this.item || this.selecting()) return;
     if (e.target.closest && e.target.closest("audio, video, input, select, textarea, button, label, summary, details")) return;
     const w = this.doc.documentElement.clientWidth;
     const x = e.clientX;
     let zone = "middle";
     if (x < w * 0.25) zone = "left";
     else if (x > w * 0.75) zone = "right";
-    if (this.settings.layout === "pages" && zone !== "middle") {
-      if ((zone === "right") !== !!this.book.rtl) this.next();
-      else this.prev();
+    if (!this.scrolls && zone !== "middle") {
+      this.clickTurn = (zone === "right") !== this.rtl ? () => this.next() : () => this.prev();
+      this.clickTurn();
     }
     if (this.hooks.onTap) this.hooks.onTap(zone);
   }
 
   onWheel(e) {
-    if (this.settings.layout !== "pages" || e.ctrlKey) return;
+    if (!this.book || !this.item || this.scrolls || e.ctrlKey) return;
     e.preventDefault();
     const now = Date.now();
     const d = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
-    if (now - this.wheelAt > 600) this.wheelSum = 0;
+    // A touchpad sends many small steps: they add up until the fingers rest.
+    if (now - this.wheelLast > 600) this.wheelSum = 0;
+    this.wheelLast = now;
+    if (now - this.wheelTurn < 350) return;
     this.wheelSum += d * (e.deltaMode === 1 ? 30 : e.deltaMode === 2 ? 600 : 1);
     if (Math.abs(this.wheelSum) < 40) return;
-    if (now - this.wheelAt < 350) return;
-    this.wheelAt = now;
+    this.wheelTurn = now;
     const dir = this.wheelSum;
     this.wheelSum = 0;
     if (dir > 0) this.next();
@@ -179,9 +229,9 @@ export class Reader {
    * past the edge moving the page sideways. Pages snap back into place.
    */
   onScroll() {
-    if (!this.book || this.spine < 0 || !this.geom) return;
+    if (!this.book || this.spine < 0 || !this.geom || this.busy) return;
     const se = this.doc.scrollingElement || this.doc.documentElement;
-    if (this.settings.layout === "scroll" && !this.item.fixed) {
+    if (this.scrolls) {
       if (Math.abs(se.scrollTop - (this.expectTop ?? -1)) < 2) return;
       this.expectTop = null;
       this.sticky = null;
@@ -191,10 +241,11 @@ export class Reader {
       return;
     }
     const want = this.page * this.geom.w;
-    if (Math.abs(se.scrollLeft - want) < 2 && se.scrollTop === 0) return;
+    if (Math.abs(this.scrollX() - want) < 2 && se.scrollTop === 0) return;
     clearTimeout(this.scrollTimer);
     this.scrollTimer = setTimeout(() => {
-      const now = se.scrollLeft;
+      if (!this.book || this.busy) return;
+      const now = this.scrollX();
       if (Math.abs(now - this.page * this.geom.w) < 2 && se.scrollTop === 0) return;
       this.sticky = null;
       this.goPage(Math.floor((now + this.geom.w / 2) / this.geom.w));
@@ -210,8 +261,26 @@ export class Reader {
 
   // ------------------------------------------------------------ rendering
 
-  /** Show spine item `index`, then go to `target`: { page } | { last } | { hash } | { anchor } | { frac } | { hit }. */
-  async display(index, target = { page: 0 }) {
+  /**
+   * Show spine item `index`, then go to `target`: { page } | { last } | { hash } |
+   * { anchor } | { frac } | { seen } | { hit }. While it loads, `busy` holds page
+   * turns and changes of layout back: page and pages still describe the old chapter.
+   */
+  async display(index, target = { page: 0 }, kind = "move") {
+    const job = this.show(index, target, kind);
+    const done = () => {
+      if (this.busy === busy) this.busy = null;
+    };
+    const busy = job.then(done, done);
+    this.busy = busy;
+    return job;
+  }
+
+  async settled() {
+    while (this.busy) await this.busy;
+  }
+
+  async show(index, target, kind) {
     const book = this.book;
     if (!book || !book.spine[index]) return false;
     const token = ++this.token;
@@ -219,14 +288,22 @@ export class Reader {
     if (index !== this.spine) {
       const s = book.spine[index];
       let doc;
-      if (s.type.startsWith("image/")) {
-        doc = new DOMParser().parseFromString("<!DOCTYPE html><html><head></head><body class=\"quire-image-page\"><img alt=\"\"></body></html>", "text/html");
-        doc.body.firstChild.setAttribute("src", s.path.split("/").pop());
-      } else {
-        const raw = await book.text(s.path);
-        doc = parseChapter(raw, s.path, s.type);
+      let css;
+      try {
+        if (s.type.startsWith("image/") && s.type !== SVG_TYPE) {
+          doc = page("quire-image-page", "img");
+          doc.body.firstChild.setAttribute("alt", "");
+          doc.body.firstChild.setAttribute("src", encodeURIComponent(s.path.split("/").pop()));
+        } else {
+          doc = parseChapter(await book.text(s.path), s.path, s.type);
+        }
+        css = await prepareChapter(book, doc, s.path);
+      } catch {
+        // One damaged file must not stop the rest of the book.
+        doc = page("quire-damaged", "p");
+        doc.body.firstChild.textContent = "This part of the book is damaged and can't be shown. You can go on to the next part.";
+        css = [];
       }
-      const css = await prepareChapter(book, doc, s.path);
       if (token !== this.token) return false;
       this.mount(doc, css, s);
       this.spine = index;
@@ -235,7 +312,7 @@ export class Reader {
     }
     this.layout();
     this.goTarget(target);
-    this.emit();
+    this.emit(kind);
     return true;
   }
 
@@ -247,17 +324,9 @@ export class Reader {
     const lang = srcHtml.getAttribute("lang") || srcHtml.getAttributeNS("http://www.w3.org/XML/1998/namespace", "lang") || this.book.meta.language || "";
     if (lang) html.setAttribute("lang", lang);
     for (const n of ["dir", "class"]) if (srcHtml.getAttribute(n)) html.setAttribute(n, srcHtml.getAttribute(n));
-    d.querySelectorAll("style[data-book]").forEach((s) => s.remove());
-    const user = d.getElementById("quire-user");
-    if (this.settings.bookStyles || item.fixed) {
-      for (const text of css) {
-        const st = d.createElement("style");
-        st.setAttribute("data-book", "");
-        st.textContent = text;
-        d.head.insertBefore(st, user);
-      }
-    }
+    this.item = item;
     this.bookCss = css;
+    this.putBookCss();
     const src = bodyOf(srcDoc);
     let body;
     if (src) {
@@ -274,10 +343,31 @@ export class Reader {
     html.replaceChild(body, d.body);
     this.body = body;
     this.nodesCache = null;
-    this.item = item;
+    this.rtlText = null;
     this.viewport = srcDoc.quireViewport || null;
     if (item.fixed) this.readViewport(srcDoc);
+    const svg = item.type === SVG_TYPE ? body.querySelector("svg") : null;
+    if (svg && !svg.hasAttribute("viewBox")) {
+      // Without a viewBox a picture can't be fitted to the page.
+      const [w, h] = ["width", "height"].map((a) => parseFloat(svg.getAttribute(a)));
+      if (w > 0 && h > 0) svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    }
     this.clearHighlight();
+  }
+
+  /** The book's own style sheets, before Quire's; none when the reader turned them off (a fixed page needs them). */
+  putBookCss() {
+    const d = this.doc;
+    d.querySelectorAll("style[data-book]").forEach((s) => s.remove());
+    if (!this.settings.bookStyles && !this.item.fixed) return;
+    const user = d.getElementById("quire-user");
+    for (const { text, media } of this.bookCss || []) {
+      const st = d.createElement("style");
+      st.setAttribute("data-book", "");
+      if (media) st.media = media;
+      st.textContent = text;
+      d.head.insertBefore(st, user);
+    }
   }
 
   readViewport() {
@@ -311,19 +401,28 @@ export class Reader {
 
   frameSize() {
     const d = this.doc;
-    return { w: Math.max(1, d.documentElement.clientWidth || this.frame.clientWidth), h: Math.max(1, this.frame.clientHeight) };
+    // Only the scroll layout has a scrollbar to leave room for; it may still be there while the page layout is worked out.
+    const w = (this.scrolls && d.documentElement.clientWidth) || this.frame.clientWidth;
+    return { w: Math.max(1, w), h: Math.max(1, this.frame.clientHeight) };
   }
 
   userCss() {
     const s = this.settings;
     const t = themeColors(s.theme);
     const { w, h } = this.frameSize();
+    this.geom = { w, h, px: 0, py: 0, cols: 1 };
     const fs = 16 * (s.size / 100);
     const out = [];
     out.push(`:root { color-scheme: ${t.dark ? "dark" : "light"}; }`);
     out.push(`::highlight(quire-search) { background-color: #ffd54a; color: #111; }`);
     out.push(`::highlight(quire-hit) { background-color: #ff9f1a; color: #111; }`);
     out.push(`html { background: ${t.bg} !important; color: ${t.fg} !important; }`);
+
+    if (this.item && this.item.type === SVG_TYPE) {
+      out.push(`html, body { margin: 0 !important; height: 100% !important; overflow: hidden !important; }`);
+      out.push(`body > svg { display: block; width: 100vw !important; height: 100vh !important; }`);
+      return out.join("\n");
+    }
 
     if (this.item && this.item.fixed) {
       // A fixed-layout page is a picture of a page: its own colors stay.
@@ -393,6 +492,8 @@ export class Reader {
     const colW = Math.floor((w - 2 * px - (cols - 1) * gap) / cols) - 1;
     const colH = h - 2 * py;
     this.geom = { w, h, px, py, cols };
+    // Columns run the way the text does, and so does the scrolling that shows them.
+    out.push(`html, body { direction: ${this.rtlText ? "rtl" : "ltr"} !important; }`);
     out.push(`html { width: 100% !important; height: 100% !important; max-width: none !important; overflow: hidden !important; margin: 0 !important; padding: 0 !important;` +
       ` columns: auto !important; writing-mode: horizontal-tb !important; transform: none !important; }`);
     out.push(`body { box-sizing: border-box !important; width: ${w}px !important; min-width: 0 !important; max-width: none !important; height: ${h}px !important;` +
@@ -406,8 +507,13 @@ export class Reader {
 
   layout() {
     const d = this.doc;
-    if (!d) return;
-    d.getElementById("quire-user").textContent = this.userCss();
+    if (!d || !this.body) return;
+    const user = d.getElementById("quire-user");
+    if (this.rtlText === null) {
+      user.textContent = "";
+      this.rtlText = this.win.getComputedStyle(this.body).direction === "rtl";
+    }
+    user.textContent = this.userCss();
     d.documentElement.style.removeProperty("visibility");
     this.countPages();
   }
@@ -426,7 +532,7 @@ export class Reader {
       d.documentElement.appendChild(end);
     }
     end.style.cssText = "position:absolute;top:0;left:0;width:1px;height:1px;margin:0;padding:0;border:0;visibility:hidden;pointer-events:none;display:none";
-    if (this.item && (this.item.fixed || this.item.type.startsWith("image/"))) {
+    if (this.single) {
       this.pages = 1;
       return;
     }
@@ -439,7 +545,13 @@ export class Reader {
     // The last column's own width, not the padding after it, decides the count.
     this.pages = Math.max(1, Math.ceil((se.scrollWidth - this.geom.px - 1) / w));
     end.style.display = "block";
-    end.style.left = this.pages * w - 1 + "px";
+    end.style.left = (this.rtlText ? (1 - this.pages) * w : this.pages * w - 1) + "px";
+  }
+
+  /** How far the pages are scrolled, counted from the first page (Firefox counts down from 0 in right-to-left text). */
+  scrollX() {
+    const d = this.doc;
+    return Math.abs((d.scrollingElement || d.documentElement).scrollLeft);
   }
 
   /**
@@ -454,7 +566,8 @@ export class Reader {
   }
 
   async relayout() {
-    if (!this.book || this.spine < 0) return;
+    // A chapter on its way in is laid out for the new size when it is ready.
+    if (!this.book || this.spine < 0 || this.busy) return;
     const a = this.keepPlace();
     this.layout();
     if (a) this.goTarget({ anchor: a });
@@ -465,20 +578,12 @@ export class Reader {
   async applySettings(settings) {
     const old = this.settings;
     this.settings = settings;
+    await this.settled();
     if (!this.book || this.spine < 0) return;
     if (old && old.bookStyles !== settings.bookStyles) {
       const a = this.keepPlace();
-      const d = this.doc;
-      d.querySelectorAll("style[data-book]").forEach((s) => s.remove());
-      if (settings.bookStyles || this.item.fixed) {
-        const user = d.getElementById("quire-user");
-        for (const text of this.bookCss || []) {
-          const st = d.createElement("style");
-          st.setAttribute("data-book", "");
-          st.textContent = text;
-          d.head.insertBefore(st, user);
-        }
-      }
+      this.putBookCss();
+      this.rtlText = null;
       this.layout();
       await this.settle(this.token);
       this.countPages();
@@ -495,23 +600,33 @@ export class Reader {
     const d = this.doc;
     const se = d.scrollingElement || d.documentElement;
     this.page = Math.max(0, Math.min(this.pages - 1, p));
-    if (this.settings.layout === "scroll" || this.item.fixed || this.item.type.startsWith("image/")) {
+    if (this.scrolls || this.single) {
       se.scrollLeft = 0;
-      if (this.settings.layout === "scroll" && !this.item.fixed) se.scrollTop = Math.round(this.page * this.geom.h);
+      if (this.scrolls) se.scrollTop = Math.round(this.page * this.geom.h);
       else se.scrollTop = 0;
       this.expectTop = se.scrollTop;
       return;
     }
     se.scrollTop = 0;
-    se.scrollLeft = this.page * this.geom.w;
+    se.scrollLeft = this.page * this.geom.w * (this.rtlText ? -1 : 1);
   }
 
   /** The page (or, in the scroll layout, the scroll position) for a box of the chapter. */
   pageOfRect(r) {
     const d = this.doc;
     const se = d.scrollingElement || d.documentElement;
-    if (this.settings.layout === "scroll") return Math.max(0, r.top + se.scrollTop - this.geom.py);
-    return Math.floor((r.left + se.scrollLeft + 1) / this.geom.w);
+    if (this.single) return 0;
+    if (this.scrolls) return Math.max(0, r.top + se.scrollTop - this.geom.py);
+    return Math.floor((this.startOf(r) + 1) / this.geom.w);
+  }
+
+  /** How far into the row of pages a box begins, and ends, in reading direction. */
+  startOf(r) {
+    return (this.rtlText ? this.geom.w - r.right : r.left) + this.scrollX();
+  }
+
+  endOf(r) {
+    return (this.rtlText ? this.geom.w - r.left : r.right) + this.scrollX();
   }
 
   goScroll(y) {
@@ -524,7 +639,7 @@ export class Reader {
 
   goRect(r) {
     if (!r) return false;
-    if (this.settings.layout === "scroll" && !this.item.fixed) this.goScroll(this.pageOfRect(r));
+    if (this.scrolls) this.goScroll(this.pageOfRect(r));
     else this.goPage(this.pageOfRect(r));
     return true;
   }
@@ -532,7 +647,7 @@ export class Reader {
   goTarget(t) {
     t = t || {};
     if (t.last) {
-      if (this.settings.layout === "scroll" && !this.item.fixed) this.goScroll(1e9);
+      if (this.scrolls) this.goScroll(1e9);
       else this.goPage(this.pages - 1);
       return;
     }
@@ -542,10 +657,15 @@ export class Reader {
     }
     if (t.anchor) {
       const r = this.rectAt(t.anchor);
-      if (r && this.goRect(r)) return;
+      if (r && this.goRect(r)) {
+        // The place asked for stays the reader's place until they move, even if this page begins before it.
+        this.sticky = { path: t.anchor.path, offset: t.anchor.offset };
+        return;
+      }
       if (typeof t.anchor.frac === "number") return this.goFrac(t.anchor.frac);
     }
     if (typeof t.frac === "number") return this.goFrac(t.frac);
+    if (typeof t.seen === "number") return this.goSeen(t.seen);
     if (t.hit) {
       const range = this.rangeFor(t.hit);
       if (range) {
@@ -559,11 +679,21 @@ export class Reader {
 
   goFrac(f) {
     f = Math.max(0, Math.min(1, f));
-    if (this.settings.layout === "scroll" && !this.item.fixed) {
+    if (this.scrolls) {
       const se = this.doc.scrollingElement || this.doc.documentElement;
       this.goScroll(f * Math.max(0, se.scrollHeight - this.geom.h));
     } else {
       this.goPage(Math.min(this.pages - 1, Math.floor(f * this.pages)));
+    }
+  }
+
+  /** Go to where `f` of the chapter has been read, this page included (what the position slider shows). */
+  goSeen(f) {
+    if (this.scrolls) {
+      const se = this.doc.scrollingElement || this.doc.documentElement;
+      this.goScroll(f * se.scrollHeight - this.geom.h);
+    } else {
+      this.goPage(Math.ceil(f * this.pages - 0.001) - 1);
     }
   }
 
@@ -597,9 +727,10 @@ export class Reader {
   }
 
   async next() {
-    if (!this.book) return;
+    await this.settled();
+    if (!this.book || !this.item) return;
     this.sticky = null;
-    if (this.settings.layout === "scroll" && !this.item.fixed && !this.item.type.startsWith("image/")) {
+    if (this.scrolls) {
       const se = this.doc.scrollingElement || this.doc.documentElement;
       const max = se.scrollHeight - this.geom.h;
       if (se.scrollTop < max - 2) {
@@ -613,17 +744,17 @@ export class Reader {
       return;
     }
     if (this.spine < this.book.spine.length - 1) {
-      await this.display(this.spine + 1, { page: 0 });
-      this.emit("page");
+      await this.display(this.spine + 1, { page: 0 }, "page");
     } else if (this.hooks.onEnd) {
       this.hooks.onEnd();
     }
   }
 
   async prev() {
-    if (!this.book) return;
+    await this.settled();
+    if (!this.book || !this.item) return;
     this.sticky = null;
-    if (this.settings.layout === "scroll" && !this.item.fixed && !this.item.type.startsWith("image/")) {
+    if (this.scrolls) {
       const se = this.doc.scrollingElement || this.doc.documentElement;
       if (se.scrollTop > 2) {
         this.goScroll(Math.max(0, se.scrollTop - this.geom.h + 40));
@@ -636,8 +767,7 @@ export class Reader {
       return;
     }
     if (this.spine > 0) {
-      await this.display(this.spine - 1, { last: true });
-      this.emit("page");
+      await this.display(this.spine - 1, { last: true }, "page");
     }
   }
 
@@ -646,6 +776,7 @@ export class Reader {
   }
 
   async prevChapter() {
+    await this.settled();
     if (!this.book) return;
     if (this.page > 0 || this.scrolled()) await this.display(this.spine, { page: 0 });
     else if (this.spine > 0) await this.display(this.spine - 1, { page: 0 });
@@ -653,7 +784,7 @@ export class Reader {
 
   scrolled() {
     const se = this.doc.scrollingElement || this.doc.documentElement;
-    return this.settings.layout === "scroll" && se.scrollTop > 2;
+    return this.scrolls && se.scrollTop > 2;
   }
 
   async chapterStart() {
@@ -695,10 +826,10 @@ export class Reader {
     // f over the whole book, by the size of its files.
     const book = this.book;
     const at = Math.max(0, Math.min(1, f)) * book.totalSize;
-    let i = book.spine.findIndex((s) => at < s.start + s.size);
+    let i = book.spine.findIndex((s) => at <= s.start + s.size);
     if (i < 0) i = book.spine.length - 1;
     const s = book.spine[i];
-    await this.display(i, { frac: (at - s.start) / s.size });
+    await this.display(i, { seen: (at - s.start) / s.size });
   }
 
   // ------------------------------------------------------------ positions
@@ -710,12 +841,12 @@ export class Reader {
 
   /** The first character shown on the current page: { path, offset } from the body. */
   anchor() {
-    if (!this.body || !this.item || this.item.fixed || this.item.type.startsWith("image/")) return null;
+    if (!this.body || !this.item || this.single) return null;
     const d = this.doc;
     const se = d.scrollingElement || d.documentElement;
-    const scroll = this.settings.layout === "scroll";
+    const scroll = this.scrolls;
     const start = scroll ? se.scrollTop + 1 : this.page * this.geom.w + 1;
-    const after = (r) => (scroll ? r.bottom + se.scrollTop > start : r.right + se.scrollLeft > start);
+    const after = (r) => (scroll ? r.bottom + se.scrollTop > start : this.endOf(r) > start);
     const range = d.createRange();
     for (const n of this.textNodes()) {
       if (!n.data.trim()) continue;
@@ -757,7 +888,7 @@ export class Reader {
     const s = this.book.spine[this.spine];
     let frac;
     let seen;
-    if (this.settings.layout === "scroll" && !this.item.fixed && !this.item.type.startsWith("image/")) {
+    if (this.scrolls) {
       const se = this.doc.scrollingElement || this.doc.documentElement;
       const max = Math.max(1, se.scrollHeight - this.geom.h);
       frac = Math.min(1, se.scrollTop / max);
@@ -785,7 +916,7 @@ export class Reader {
     const el = this.elementFor(hash);
     const r = el && this.rectOf(el);
     if (!r) return -1;
-    if (this.settings.layout === "scroll") return Math.floor(this.pageOfRect(r) / this.geom.h);
+    if (this.scrolls) return Math.floor(this.pageOfRect(r) / this.geom.h);
     return this.pageOfRect(r);
   }
 

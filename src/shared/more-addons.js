@@ -27,6 +27,8 @@ export const ADDONS = [
     what: "Get told when a web page, or one part of it, changes", android: true, live: true },
   { id: "dustpan-cookie-cleaner@c4rcer", slug: "dustpan-cookie-cleaner", name: "Dustpan",
     what: "Delete a site's cookies after you close its last tab, except the sites you keep", android: true, live: true },
+  { id: "talent-ledger@spikespegal", slug: "talent-ledger", name: "TalentLedger",
+    what: "Track candidates, notes and follow-ups for recruiting, privately, beside LinkedIn", android: false, live: true },
   { id: "quire-epub-reader@c4rcer", slug: "quire-epub-reader", name: "Quire",
     what: "Read EPUB books in Firefox, offline, with your library and your place kept", android: true, live: false },
 ];

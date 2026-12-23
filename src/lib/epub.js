@@ -7,7 +7,7 @@ import { openZip, ZipError } from "./zip.js";
 export class BookError extends Error {
   constructor(code, detail = "") {
     super(code + (detail ? ": " + detail : ""));
-    this.code = code; // notepub | drm | damaged | empty | toolarge
+    this.code = code; // notepub | drm | locked | damaged | empty | toolarge
   }
 }
 
@@ -25,6 +25,9 @@ export const NS = {
 
 const FONT_IDPF = "http://www.idpf.org/2008/embedding";
 const FONT_ADOBE = "http://ns.adobe.com/pdf/enc#RC";
+
+// Languages written from right to left: their books turn the other way unless they say otherwise.
+const RTL_LANG = /^(ar|he|iw|fa|ur|yi|ps|sd|ug|dv|ckb)(-|_|$)/i;
 
 const BASE = "https://book.quire.invalid/";
 const BASE_ORIGIN = new URL(BASE).origin;
@@ -90,21 +93,38 @@ export function decodeText(bytes) {
   }
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes.subarray(2));
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes.subarray(2));
+  if (bytes.length >= 2 && bytes[0] === 0x3c && bytes[1] === 0) return new TextDecoder("utf-16le").decode(bytes);
+  if (bytes.length >= 2 && bytes[0] === 0 && bytes[1] === 0x3c) return new TextDecoder("utf-16be").decode(bytes);
   const head = new TextDecoder("windows-1252").decode(bytes.subarray(0, 1024));
   const m = /<\?xml[^>]*encoding\s*=\s*["']([A-Za-z0-9._-]+)["']/i.exec(head) || /<meta[^>]+charset\s*=\s*["']?([A-Za-z0-9._-]+)/i.exec(head);
-  let label = m ? m[1] : "utf-8";
+  let decoder;
   try {
-    return new TextDecoder(label).decode(bytes);
+    decoder = new TextDecoder(m ? m[1] : "utf-8");
   } catch {
-    label = "utf-8";
+    decoder = new TextDecoder("utf-8");
   }
-  return new TextDecoder(label).decode(bytes);
+  // A label that could be read as plain letters was not written in UTF-16, whatever it says.
+  if (decoder.encoding.startsWith("utf-16")) decoder = new TextDecoder("utf-8");
+  return decoder.decode(bytes);
 }
 
 export function parseXml(text) {
   const doc = new DOMParser().parseFromString(text, "application/xml");
   if (doc.documentElement.localName === "parsererror" || doc.getElementsByTagNameNS("*", "parsererror").length) return null;
   return doc;
+}
+
+const VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+const SELF_CLOSED = /<([A-Za-z][\w:.-]*)((?:"[^"]*"|'[^']*'|[^<>"'])*?)\/>/g;
+
+/**
+ * Parse XHTML that is not well-formed as HTML. HTML does not know <title/> or
+ * <a id="x"/>: it would leave them open and swallow the text after them, so
+ * they are closed first.
+ */
+export function parseBroken(raw) {
+  const closed = raw.replace(SELF_CLOSED, (tag, name, attrs) => (VOID.has(name.toLowerCase()) ? tag : `<${name}${attrs}></${name}>`));
+  return new DOMParser().parseFromString(closed, "text/html");
 }
 
 function all(root, localName, ns = "*") {
@@ -130,12 +150,23 @@ export async function openBook(blob) {
   try {
     zip = await openZip(blob);
   } catch (e) {
-    if (e instanceof ZipError) throw new BookError(e.code === "notzip" ? "notepub" : "damaged", e.message);
-    throw e;
+    throw asBookError(e);
   }
   const book = new Book(zip);
-  await book.load();
+  try {
+    await book.load();
+  } catch (e) {
+    // These files say that a shop's protection was used. On their own they lock nothing.
+    if (["META-INF/rights.xml", "META-INF/sinf.xml"].some((n) => zip.has(n))) throw new BookError("drm", String(e));
+    throw asBookError(e);
+  }
   return book;
+}
+
+const ZIP_CODES = { notzip: "notepub", encrypted: "locked", toolarge: "toolarge" };
+
+function asBookError(e) {
+  return e instanceof ZipError ? new BookError(ZIP_CODES[e.code] || "damaged", e.message) : e;
 }
 
 export class Book {
@@ -150,6 +181,7 @@ export class Book {
     this.toc = [];
     this.coverPath = "";
     this.navPath = "";
+    this.closed = false;
   }
 
   async text(path) {
@@ -162,9 +194,6 @@ export class Book {
 
   async load() {
     const zip = this.zip;
-    for (const n of ["META-INF/rights.xml", "META-INF/sinf.xml"]) {
-      if (zip.has(n)) throw new BookError("drm", n);
-    }
     let opfPath = "";
     if (zip.has("META-INF/container.xml")) {
       const c = await this.xml("META-INF/container.xml").catch(() => null);
@@ -225,7 +254,8 @@ export class Book {
 
     // Reading order
     const spineEl = first(pkg, "spine");
-    this.rtl = (spineEl && spineEl.getAttribute("page-progression-direction")) === "rtl";
+    const turns = (spineEl && spineEl.getAttribute("page-progression-direction")) || "";
+    this.rtl = turns === "rtl" || (turns !== "ltr" && RTL_LANG.test(this.meta.language));
     for (const ref of all(spineEl, "itemref")) {
       let item = this.manifest.get(ref.getAttribute("idref"));
       // A spine item in a type a browser can not show may name a fallback that it can.
@@ -246,7 +276,8 @@ export class Book {
       at += s.size;
     }
     this.totalSize = at;
-    this.byPath = new Map(this.spine.map((s) => [s.path, s.index]));
+    this.byPath = new Map(); // a file listed twice: its first place
+    for (const s of this.spine) if (!this.byPath.has(s.path)) this.byPath.set(s.path, s.index);
 
     await this.loadEncryption();
 
@@ -283,9 +314,7 @@ export class Book {
       const ncx = (tocId && this.manifest.get(tocId)) || items.find((i) => i.type === "application/x-dtbncx+xml");
       if (ncx && ncx.exists) this.toc = await this.readNcx(ncx.path).catch(() => []);
     }
-    this.tocFromHeadings = false;
     if (!this.toc.length) {
-      this.tocFromHeadings = true;
       this.toc = this.spine.filter((s) => s.linear).map((s, n) => ({ label: "Section " + (n + 1), path: s.path, hash: "", spine: s.index, children: [] }));
     }
     this.flatToc = [];
@@ -307,7 +336,7 @@ export class Book {
 
   async readNav(path) {
     const raw = await this.text(path);
-    const doc = parseXml(raw) || new DOMParser().parseFromString(raw, "text/html");
+    const doc = parseXml(raw) || parseBroken(raw);
     const navs = all(doc, "nav");
     const nav = navs.find((n) => epubType(n).includes("toc")) || navs[0];
     if (!nav) return [];
@@ -316,8 +345,10 @@ export class Book {
       const out = [];
       for (const li of ol.children) {
         if (li.localName !== "li") continue;
-        const a = [...li.children].find((c) => c.localName === "a" || c.localName === "span");
         const sub = [...li.children].find((c) => c.localName === "ol" || c.localName === "ul");
+        const own = [...li.children].filter((c) => c !== sub);
+        const pick = (name) => own.find((c) => c.localName === name) || own.map((c) => first(c, name)).find(Boolean);
+        const a = pick("a") || pick("span");
         const label = a ? text(a) || (a.getAttribute("title") || "") : "";
         const href = a && a.localName === "a" ? a.getAttribute("href") : null;
         const r = href ? resolveHref(path, href) : null;
@@ -416,6 +447,7 @@ export class Book {
     const job = (async () => {
       let bytes = await this.zip.bytes(key);
       bytes = await this.deobfuscate(key, bytes);
+      if (this.closed) return null;
       const u = URL.createObjectURL(new Blob([bytes], { type: type || this.typeOf(key) }));
       this.urls.set(key, u);
       return u;
@@ -424,20 +456,12 @@ export class Book {
     return job;
   }
 
-  /** A blob URL for text made from a file (a style sheet with its links rewritten), cached under its own key. */
-  textUrl(key, body, type) {
-    if (this.urls.has(key)) return this.urls.get(key);
-    const u = URL.createObjectURL(new Blob([body], { type }));
-    this.urls.set(key, u);
-    return u;
-  }
-
   async coverBlob() {
     let path = this.coverPath;
     if (!path && this.coverPage) {
       try {
         const raw = await this.text(this.coverPage);
-        const doc = parseXml(raw) || new DOMParser().parseFromString(raw, "text/html");
+        const doc = parseXml(raw) || parseBroken(raw);
         const img = first(doc, "img") || first(doc, "image");
         const href = img && (img.getAttribute("src") || img.getAttribute("href") || img.getAttributeNS(NS.xlink, "href"));
         const r = href && resolveHref(this.coverPage, href);
@@ -461,6 +485,7 @@ export class Book {
   }
 
   close() {
+    this.closed = true;
     for (const u of this.urls.values()) URL.revokeObjectURL(u);
     this.urls.clear();
   }

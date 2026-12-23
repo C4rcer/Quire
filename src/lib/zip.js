@@ -6,7 +6,7 @@
 export class ZipError extends Error {
   constructor(code, detail = "") {
     super(code + (detail ? ": " + detail : ""));
-    this.code = code; // notzip | damaged | encrypted | method | toolarge
+    this.code = code; // notzip | damaged | encrypted | method | toolarge | missing
   }
 }
 
@@ -76,7 +76,8 @@ export async function openZip(blob) {
     const xlen = cd.getUint16(p + 30, true);
     const clen = cd.getUint16(p + 32, true);
     let offset = cd.getUint32(p + 42, true);
-    const name = decodeName(new Uint8Array(cd.buffer, p + 46, nlen), (flags & 0x800) !== 0);
+    // Some old Windows tools write backslashes, which the format does not allow.
+    const name = decodeName(new Uint8Array(cd.buffer, p + 46, nlen), (flags & 0x800) !== 0).replaceAll("\\", "/");
     if (csize === 0xffffffff || usize === 0xffffffff || offset === 0xffffffff) {
       let q = p + 46 + nlen;
       const end = q + xlen;

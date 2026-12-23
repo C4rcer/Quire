@@ -5,12 +5,13 @@
 // Anything on the internet is left pointing nowhere: the reader frame's CSP
 // allows blob: and data: only, so a book can not load or send anything.
 
-import { NS, parseXml, resolveHref } from "./epub.js";
+import { NS, parseXml, parseBroken, resolveHref, typeFromName } from "./epub.js";
 
 const DROP = new Set([
-  "script", "iframe", "frame", "frameset", "object", "embed", "applet", "base", "meta", "portal",
-  "noscript", "template", "dialog", "fencedframe",
+  "script", "iframe", "frame", "frameset", "embed", "applet", "base", "meta", "portal",
+  "template", "dialog", "fencedframe",
 ]);
+const XHTML_NS = /xmlns\s*=\s*["']http:\/\/www\.w3\.org\/1999\/xhtml/i;
 const URL_ATTRS = ["href", "src", "action", "formaction", "poster", "data", "background", "cite", "longdesc", "srcset"];
 const MEDIA = new Set(["img", "audio", "video", "source", "track", "input"]);
 
@@ -19,7 +20,8 @@ export function parseChapter(raw, path, type) {
   let doc = null;
   if (type !== "text/html") doc = parseXml(raw);
   if (!doc || !doc.documentElement || (doc.documentElement.namespaceURI !== NS.xhtml && doc.documentElement.namespaceURI !== NS.svg)) {
-    doc = new DOMParser().parseFromString(raw, "text/html");
+    const xhtml = type !== "text/html" || XHTML_NS.test(raw.slice(0, 2000));
+    doc = xhtml ? parseBroken(raw) : new DOMParser().parseFromString(raw, "text/html");
   }
   if (doc.documentElement.namespaceURI === NS.svg) {
     // A page that is one SVG image: put it in an HTML body.
@@ -49,6 +51,7 @@ function headOf(doc) {
 export function sanitize(doc, path) {
   const root = doc.documentElement;
   const drop = [];
+  const objects = [];
   const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_PROCESSING_INSTRUCTION | NodeFilter.SHOW_COMMENT);
   for (let n = walker.currentNode; n; n = walker.nextNode()) {
     if (n.nodeType !== 1) {
@@ -64,6 +67,7 @@ export function sanitize(doc, path) {
       drop.push(n);
       continue;
     }
+    if (name === "object" || name === "noscript") objects.push(n);
     for (const a of [...n.attributes]) {
       const an = a.localName.toLowerCase();
       if (an.startsWith("on")) {
@@ -78,19 +82,35 @@ export function sanitize(doc, path) {
         n.removeAttributeNode(a);
       }
     }
-    if (name === "a" || (name === "area")) markLink(n, path);
-    if (n.namespaceURI === NS.svg && name === "a") markLink(n, path);
+    if (name === "a" || name === "area") markLink(n, path);
     if (name === "form") n.removeAttribute("action");
   }
   for (const n of drop) n.remove();
+  for (const n of objects) replaceObject(n);
+}
+
+/** An <object> that is a picture becomes an <img>; any other, and <noscript>, gives way to what is inside it. */
+function replaceObject(n) {
+  const data = n.localName.toLowerCase() === "object" ? n.getAttribute("data") : null;
+  const type = (n.getAttribute("type") || typeFromName((data || "").replace(/[?#].*$/, ""))).toLowerCase();
+  if (!data || !type.startsWith("image/")) {
+    n.replaceWith(...n.childNodes);
+    return;
+  }
+  const img = n.ownerDocument.createElementNS(NS.xhtml, "img");
+  for (const a of ["id", "class", "style", "width", "height", "title"]) if (n.hasAttribute(a)) img.setAttribute(a, n.getAttribute(a));
+  img.setAttribute("alt", n.textContent.replace(/\s+/g, " ").trim());
+  img.setAttribute("src", data);
+  n.replaceWith(img);
 }
 
 function markLink(a, path) {
+  // Quire's own marks: a book must not be able to set them itself.
+  a.removeAttribute("data-quire-href");
+  a.removeAttribute("data-quire-ext");
   const href = a.getAttribute("href") ?? a.getAttributeNS(NS.xlink, "href");
   if (href == null) return;
   const r = resolveHref(path, href);
-  a.removeAttribute("data-quire-href");
-  a.removeAttribute("data-quire-ext");
   if (!r) return;
   if (r.external) {
     if (/^(https?|mailto):$/.test(r.protocol)) a.setAttribute("data-quire-ext", r.external);
@@ -101,8 +121,9 @@ function markLink(a, path) {
 
 // ---------------------------------------------------------------- resources
 
-const URL_RE = /url\(\s*(["']?)([^"')]*?)\1\s*\)/gi;
-const IMPORT_RE = /@import\s+(?:url\(\s*(["']?)([^"')]*?)\1\s*\)|(["'])([^"']*?)\3)[^;]*;/gi;
+// An address in double quotes, in single quotes, or bare.
+const URL_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^"')\s][^)]*?))\s*\)/gi;
+const IMPORT_RE = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^"')\s][^)]*?))\s*\)|"([^"]*)"|'([^']*)')([^;]*);/gi;
 
 async function replaceAsync(str, re, fn) {
   const jobs = [];
@@ -117,16 +138,19 @@ async function replaceAsync(str, re, fn) {
 
 /** CSS with @import inlined and every url() pointed at a blob URL of the book (or emptied, for anything else). */
 export async function rewriteCss(book, css, fromPath, depth = 0, seen = new Set()) {
-  css = await replaceAsync(css, IMPORT_RE, async (all, q1, u1, q2, u2) => {
-    const r = resolveHref(fromPath, u1 || u2);
+  css = await replaceAsync(css, IMPORT_RE, async (all, a, b, c, d, e, when) => {
+    const r = resolveHref(fromPath, a || b || c || d || e);
     if (!r || !r.path || depth > 4 || seen.has(r.path) || !book.zip.has(r.path)) return "";
     seen.add(r.path);
     const text = await book.text(r.path).catch(() => "");
-    return rewriteCss(book, text, book.zip.find(r.path).name, depth + 1, seen);
+    const inner = await rewriteCss(book, text, book.zip.find(r.path).name, depth + 1, seen);
+    const media = when.trim();
+    return media && !/^(layer|supports)\b/i.test(media) ? `@media ${media} {\n${inner}\n}` : inner;
   });
-  return replaceAsync(css, URL_RE, async (all, q, u) => {
-    const raw = (u || "").trim();
-    if (!raw || raw.startsWith("#")) return all;
+  return replaceAsync(css, URL_RE, async (all, a, b, c) => {
+    const raw = (a || b || c || "").trim();
+    // blob: is what an imported sheet's own links were already turned into.
+    if (!raw || raw.startsWith("#") || /^blob:/i.test(raw)) return all;
     if (/^data:/i.test(raw)) return /^data:(image|font|application\/(font|x-font)|audio|video)/i.test(raw) ? all : "url()";
     const r = resolveHref(fromPath, raw);
     if (!r || !r.path) return "url()";
@@ -154,7 +178,7 @@ async function setUrl(book, el, attr, path, ns = null) {
 
 /**
  * Point every resource of a parsed chapter at blob URLs and collect its style
- * sheets (linked and inline, in order) as CSS text. The <link> and <style>
+ * sheets (linked and inline, in order) as { text, media }. The <link> and <style>
  * elements of the head are removed: the reader puts the CSS in its own frame.
  */
 export async function prepareChapter(book, doc, path) {
@@ -162,15 +186,16 @@ export async function prepareChapter(book, doc, path) {
   const head = headOf(doc);
   const styleEls = [...doc.querySelectorAll("link, style")].filter((el) => !el.closest("svg"));
   for (const el of styleEls) {
+    const media = (el.getAttribute("media") || "").trim();
     if (el.localName === "link") {
       const r = resolveHref(path, el.getAttribute("href"));
       if (r && r.path && book.zip.has(r.path)) {
         const p = book.zip.find(r.path).name;
         const text = await book.text(p).catch(() => "");
-        css.push(await rewriteCss(book, text, p));
+        css.push({ text: await rewriteCss(book, text, p), media });
       }
     } else {
-      css.push(await rewriteCss(book, el.textContent, path));
+      css.push({ text: await rewriteCss(book, el.textContent, path), media });
     }
     el.remove();
   }
@@ -243,20 +268,41 @@ export { bodyOf, headOf };
 
 // ------------------------------------------------------------------ search
 
-/** Lower case with accents taken off, one output character per input character (so indexes line up). */
+// Characters that books print and readers type differently, by code point.
+const SAME = new Map([
+  ...[0x2018, 0x2019, 0x201a, 0x201b, 0x2032, 0x02bc].map((c) => [c, "'"]),
+  ...[0x201c, 0x201d, 0x201e, 0x201f, 0x2033].map((c) => [c, '"']),
+  ...[0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212].map((c) => [c, "-"]),
+]);
+// Soft hyphens and other marks with no shape of their own.
+const UNSEEN = new Set([0xad, 0x200b, 0x200c, 0x200d, 0x2060, 0xfeff]);
+
+/** Accents, Hebrew points and Arabic vowel marks; not the marks that make another letter in Japanese or Indian scripts. */
+function isAccent(c) {
+  return (c >= 0x300 && c <= 0x36f) || (c >= 0x591 && c <= 0x5c7) || (c >= 0x610 && c <= 0x61a) || (c >= 0x64b && c <= 0x65f) || c === 0x670;
+}
+
+/** One character as search sees it: lower case, no accents, plain quotes and hyphens. May be empty, or longer than it was. */
+function foldChar(ch) {
+  const c = ch.codePointAt(0);
+  if (c < 0x80) return ch.toLowerCase();
+  if (UNSEEN.has(c) || isAccent(c)) return "";
+  if (SAME.has(c)) return SAME.get(c);
+  const parts = ch.normalize(c >= 0xfb00 && c <= 0xfb06 ? "NFKD" : "NFD");
+  let out = "";
+  for (const p of parts) if (!isAccent(p.codePointAt(0))) out += p;
+  return out.normalize("NFC").toLowerCase();
+}
+
 export function fold(s) {
   let out = "";
-  for (const ch of s) {
-    let f = ch.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase();
-    if (f.length !== ch.length) f = f.length > ch.length ? f.slice(0, ch.length) : f.padEnd(ch.length, " ");
-    out += f;
-  }
+  for (const ch of s) out += foldChar(ch);
   return out;
 }
 
 /** Find `query` in the text nodes: [{ start: [node index, offset], end: [node index, offset], before, match, after }]. */
 export function findIn(nodes, query, limit = 200) {
-  const q = fold(query.replace(/\s+/g, " ").trim());
+  const q = fold(query).replace(/\s+/g, " ").trim();
   if (!q) return [];
   let all = "";
   const starts = [];
@@ -264,23 +310,34 @@ export function findIn(nodes, query, limit = 200) {
     starts.push(all.length);
     all += n.data;
   }
-  // Searching across line breaks in the markup: collapse whitespace in a copy, keeping a map back.
-  let flat = "";
-  const map = [];
+  // The text as search sees it, whitespace collapsed (so a match can cross line
+  // breaks in the markup), with the place in `all` where each character begins and ends.
+  const chars = [];
+  const from = [];
+  const to = [];
   let space = false;
-  const folded = fold(all);
-  for (let i = 0; i < folded.length; i++) {
-    const c = folded[i];
-    if (/\s/.test(c)) {
-      if (space) continue;
+  let i = 0;
+  for (const ch of all) {
+    const end = i + ch.length;
+    if (/\s/.test(ch) && ch.codePointAt(0) !== 0xfeff) {
+      if (!space) {
+        chars.push(" ");
+        from.push(i);
+        to.push(end);
+      }
       space = true;
-      flat += " ";
     } else {
-      space = false;
-      flat += c;
+      const f = foldChar(ch);
+      if (f) space = false;
+      for (let k = 0; k < f.length; k++) {
+        chars.push(f[k]);
+        from.push(i);
+        to.push(end);
+      }
     }
-    map.push(i);
+    i = end;
   }
+  const flat = chars.join("");
   const locate = (pos) => {
     let lo = 0;
     let hi = starts.length - 1;
@@ -293,16 +350,16 @@ export function findIn(nodes, query, limit = 200) {
   };
   const out = [];
   for (let at = flat.indexOf(q); at >= 0 && out.length < limit; at = flat.indexOf(q, at + q.length)) {
-    const s = map[at];
-    const e = map[at + q.length - 1] + 1;
+    const s = from[at];
+    const e = to[at + q.length - 1];
     const end = locate(e - 1);
     end[1] += 1;
-    out.push({
-      start: locate(s), end,
-      before: all.slice(Math.max(0, s - 60), s).replace(/\s+/g, " ").replace(/^\S*\s/, ""),
-      match: all.slice(s, e).replace(/\s+/g, " "),
-      after: all.slice(e, e + 80).replace(/\s+/g, " ").replace(/\s\S*$/, ""),
-    });
+    // Up to 60 characters before and 80 after, cut at a word unless the chapter begins or ends there.
+    let before = all.slice(Math.max(0, s - 60), s).replace(/\s+/g, " ");
+    before = s > 60 ? before.replace(/^\S*\s/, "") : before.trimStart();
+    let after = all.slice(e, e + 80).replace(/\s+/g, " ");
+    if (e + 80 < all.length) after = after.replace(/\s\S*$/, "");
+    out.push({ start: locate(s), end, before, match: all.slice(s, e).replace(/\s+/g, " "), after });
   }
   return out;
 }

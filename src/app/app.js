@@ -25,7 +25,7 @@ const state = {
   search: { token: 0, hits: [], query: "" },
   android: false,
   coverUrls: [],
-  importing: false,
+  dirty: false, // the place in the open book changed since it was last saved
 };
 
 const reader = new Reader($("page"), {
@@ -43,21 +43,34 @@ const reader = new Reader($("page"), {
 const ERRORS = {
   notepub: "This file is not an EPUB book.",
   drm: "This book is protected with DRM, so Quire can't open it. Quire reads DRM-free EPUB files, such as those from Project Gutenberg, Standard Ebooks and shops that sell without DRM.",
+  locked: "This EPUB file is locked with a password, so Quire can't open it.",
   damaged: "This EPUB file is damaged and could not be read.",
   empty: "This EPUB file has nothing to read in it.",
   toolarge: "This EPUB file holds a part that is too large to open.",
   quota: "There is not enough space on this device to keep this book.",
+  private: "Firefox doesn't let Quire keep books in a private window. Open Quire in a normal window to read.",
+  store: "Firefox could not save this book in your library.",
   missing: "The file of this book is no longer kept on this device. Open the EPUB file again to keep reading where you left off.",
 };
 
 function errorText(e) {
   if (e instanceof BookError) return ERRORS[e.code] || ERRORS.damaged;
-  if (e && (e.name === "QuotaExceededError" || /quota/i.test(String(e)))) return ERRORS.quota;
   return ERRORS.damaged;
+}
+
+function inPrivateWindow() {
+  return !!(browser.extension && browser.extension.inIncognitoContext);
+}
+
+/** Say what went wrong in the library's own storage, which is not the book's fault. */
+function storeError(e) {
+  if (e && (e.name === "QuotaExceededError" || /quota/i.test(String(e)))) return new BookError("quota", String(e));
+  return new BookError("store", String(e));
 }
 
 function message(text, kind = "", action = null) {
   const m = $("libMsg");
+  const nextStep = !m.hidden && m.className === "note" && !kind; // such as "Opening ..." for one file after another
   m.replaceChildren(document.createTextNode(text));
   m.className = "note" + (kind ? " " + kind : "");
   if (action) {
@@ -67,6 +80,8 @@ function message(text, kind = "", action = null) {
     m.append(b);
   }
   m.hidden = !text;
+  // Its place is above the books, which can be far above what is on screen.
+  if (text && !nextStep) m.scrollIntoView({ block: "nearest" });
 }
 
 let toastTimer = 0;
@@ -122,13 +137,13 @@ async function makeCover(book) {
 
 /** Keep a file in the library. Returns the record, or throws BookError. */
 async function addFile(file, name = "") {
+  if (inPrivateWindow()) throw new BookError("private");
   const blob = file.slice(0, file.size, "application/epub+zip");
   const book = await openBook(blob);
   try {
     const id = await store.bookId(blob);
     const old = await store.getBook(id);
     const cover = await makeCover(book);
-    await store.putFile(id, blob, cover);
     const rec = {
       ...(old || { addedAt: Date.now(), openedAt: 0, pos: null, progress: 0 }),
       id,
@@ -139,33 +154,41 @@ async function addFile(file, name = "") {
       size: blob.size,
       hasCover: !!cover,
     };
-    await store.saveBook(rec);
+    try {
+      await store.putFile(id, blob, cover);
+      await store.saveBook(rec);
+    } catch (e) {
+      throw storeError(e);
+    }
     return rec;
   } finally {
     book.close();
   }
 }
 
-async function importFiles(list) {
-  const files = [...list].filter((f) => f && f.size >= 0);
-  if (!files.length || state.importing) return;
-  state.importing = true;
+let importQueue = Promise.resolve();
+
+/** Add files one lot after another: some may arrive while others are still being added. */
+function importFiles(list) {
+  const files = [...list];
+  importQueue = importQueue.then(() => addFiles(files)).catch(() => {});
+  return importQueue;
+}
+
+async function addFiles(files) {
+  if (!files.length) return;
   let last = null;
   const failed = [];
-  try {
-    for (const f of files) {
-      message(`Opening ${f.name || "the book"}...`);
-      try {
-        last = await addFile(f);
-      } catch (e) {
-        failed.push([f.name, errorText(e)]);
-      }
+  for (const f of files) {
+    message(`Opening ${f.name || "the book"}...`);
+    try {
+      last = await addFile(f);
+    } catch (e) {
+      failed.push([f.name, errorText(e)]);
     }
-  } finally {
-    state.importing = false;
   }
   if (failed.length) {
-    message(failed.length === 1 && files.length === 1 ? failed[0][1] : failed.map(([n, t]) => `${n}: ${t}`).join(" "), "bad");
+    message(failed.length === 1 && files.length === 1 ? failed[0][1] : failed.map(([n, t]) => `${n}: ${t}`).join("\n"), "bad");
   } else {
     message("");
   }
@@ -241,7 +264,13 @@ async function downloadBook(url) {
     message("That link leads to a web page, not to an EPUB file.", "bad");
     return;
   }
-  const blob = await res.blob();
+  let blob;
+  try {
+    blob = await res.blob();
+  } catch {
+    message(`The download from ${host} broke off before the end. Try again.`, "bad");
+    return;
+  }
   const name = nameFromResponse(res, url);
   await importFiles([new File([blob], name, { type: "application/epub+zip" })]);
 }
@@ -363,14 +392,24 @@ function bookCard(b, file) {
 
 // ------------------------------------------------------------------ reader
 
-async function showBook(id) {
-  const rec = await store.getBook(id);
-  const file = rec && (await store.getFile(id).catch(() => null));
-  if (!rec || !file || !file.blob) {
+/** Show a book. `n` is the number of the route() call that asked: after each wait, a newer one means the reader went elsewhere. */
+async function showBook(id, n) {
+  const left = () => n !== routeNo;
+  const giveUp = async (...note) => {
+    state.dirty = false;
+    closeBook();
+    history.replaceState(null, "", location.pathname);
     showView("library");
     await renderLibrary();
-    message(rec ? ERRORS.missing : "That book is not in your library.", "warn", rec ? { label: "Open file", run: () => $("file").click() } : null);
-    history.replaceState(null, "", location.pathname);
+    message(...note);
+  };
+  const rec = await store.getBook(id);
+  const file = rec && (await store.getFile(id).catch(() => null));
+  if (left()) return;
+  if (!rec || !file || !file.blob) {
+    if (rec && inPrivateWindow()) await giveUp(ERRORS.private, "warn");
+    else if (rec) await giveUp(ERRORS.missing, "warn", { label: "Open file", run: () => $("file").click() });
+    else await giveUp("That book is not in your library.", "warn");
     return;
   }
   showView("reader");
@@ -380,13 +419,13 @@ async function showBook(id) {
   try {
     book = await openBook(file.blob);
   } catch (e) {
-    showView("library");
-    await renderLibrary();
-    message(errorText(e), "bad");
-    history.replaceState(null, "", location.pathname);
+    if (!left()) await giveUp(errorText(e), "bad");
     return;
   }
-  if (state.book) state.book.close();
+  if (left()) {
+    book.close();
+    return;
+  }
   state.book = book;
   state.rec = rec;
   state.search = { token: state.search.token + 1, hits: [], query: "" };
@@ -400,19 +439,24 @@ async function showBook(id) {
   try {
     await reader.open(book, state.settings, rec.pos);
   } catch {
-    showView("library");
-    message(ERRORS.damaged, "bad");
+    if (!left()) await giveUp(ERRORS.damaged, "bad");
     return;
   }
+  if (left()) return;
   $("loading").hidden = true;
+  message("");
   rec.openedAt = Date.now();
-  await store.saveBook(rec);
+  state.dirty = false;
+  await store.saveBook(rec).catch(() => {});
+  if (left()) return;
   document.body.dataset.ready = "1";
   $("page").focus();
 }
 
 function closeBook() {
   flushSave();
+  savePages();
+  state.search.token++; // a search still going through the book stops
   reader.close();
   if (state.book) state.book.close();
   state.book = null;
@@ -431,33 +475,53 @@ function onMove(loc, kind) {
   else text = `Page ${loc.page + 1} of ${loc.pages} \u00b7 ${pct}%`;
   $("where").textContent = text;
   $("where").dataset.page = String(loc.page);
-  if (!scrubbing) $("scrub").value = String(Math.round(loc.progress * 1000));
+  shownAt = String(Math.round(loc.progress * 1000));
+  if (!scrubbing) $("scrub").value = shownAt;
   $("backLinkBtn").hidden = !reader.history.length;
   const cur = currentToc(loc);
   $("chapTitle").textContent = cur ? cur.label : "";
   markToc(cur);
   if (kind === "page") countPage();
+  const old = state.rec.pos;
+  // The same words in another layout are the same place. Only a real move is saved,
+  // so a tab left open does not write an old place over a newer one from another tab.
+  if (!old || old.spine !== loc.spine || old.path !== loc.path || old.offset !== loc.offset || (!loc.path && old.frac !== loc.frac)) state.dirty = true;
   state.rec.pos = { spine: loc.spine, path: loc.path, offset: loc.offset, frac: loc.frac };
   state.rec.progress = loc.progress;
-  if (loc.atEnd) state.rec.finished = true;
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(flushSave, 400);
 }
 
 function flushSave() {
   clearTimeout(state.saveTimer);
-  if (state.rec) store.saveBook({ ...state.rec }).catch(() => {});
+  if (!state.rec || !state.dirty) return;
+  state.dirty = false;
+  store.saveBook({ ...state.rec }).catch(() => {});
 }
 
-let pageCount = null;
-async function countPage() {
-  if (pageCount === null) pageCount = (await browser.storage.local.get("pagesTurned")).pagesTurned || 0;
-  pageCount++;
-  if (pageCount % 10 === 0) browser.storage.local.set({ pagesTurned: pageCount });
+let turned = 0; // pages turned and not yet added to the stored count
+function countPage() {
+  turned++;
+  if (turned >= 10) savePages();
+}
+
+async function savePages() {
+  if (!turned) return;
+  const n = turned;
+  turned = 0;
+  const { pagesTurned } = await browser.storage.local.get("pagesTurned");
+  await browser.storage.local.set({ pagesTurned: (pagesTurned || 0) + n });
+}
+
+/** The tab is being left or closed: keep what is not saved yet. */
+function saveAll() {
+  flushSave();
+  savePages().catch(() => {});
 }
 
 function onLink(t) {
   if (t.external) {
+    if (!/^(https?|mailto):/i.test(t.external)) return;
     browser.tabs.create({ url: t.external }).catch(() => toast("Could not open that link."));
   } else if (t.missing) {
     toast("That link points to a part this book doesn't have.");
@@ -558,7 +622,7 @@ async function runSearch(query) {
   const MAX = 500;
   for (const s of b.spine) {
     if (token !== state.search.token) return;
-    if (s.type.startsWith("image/")) continue;
+    if (s.type.startsWith("image/") && s.type !== "image/svg+xml") continue;
     let hits = [];
     try {
       const doc = parseChapter(await b.text(s.path), s.path, s.type);
@@ -620,7 +684,6 @@ function showDisplay() {
   $("bookStyles").checked = s.bookStyles;
   $("reader").dataset.theme = s.theme;
   const t = themeColors(s.theme);
-  document.querySelector('meta[name="viewport"]').setAttribute("content", "width=device-width, initial-scale=1");
   $("page").style.background = t.bg;
 }
 
@@ -675,6 +738,8 @@ function anyPanel() {
 
 // --------------------------------------------------------------- keyboard
 
+const SCROLL_KEYS = new Set([" ", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"]);
+
 function onKey(e) {
   if (currentView() !== "reader" || !state.book) return;
   const t = e.target;
@@ -688,8 +753,11 @@ function onKey(e) {
     return;
   }
   if (typing || e.altKey || e.ctrlKey || e.metaKey) return;
-  const rtl = !!state.book.rtl;
-  const scroll = state.settings.layout === "scroll";
+  // Space presses a button that has the focus, and an open panel scrolls with its own keys.
+  if (e.key === " " && t && t.closest && t.closest("button, summary")) return;
+  if (SCROLL_KEYS.has(e.key) && t && t.closest && t.closest(".panel, .popover")) return;
+  const rtl = reader.rtl;
+  const scroll = reader.scrolls;
   let handled = true;
   switch (e.key) {
     case "ArrowRight": rtl ? reader.prev() : reader.next(); break;
@@ -751,22 +819,23 @@ function showView(v) {
   $("reader").hidden = v !== "reader";
 }
 
+let routeNo = 0;
+
 async function route() {
   const h = new URLSearchParams(location.hash.slice(1));
+  if (h.get("book") && state.rec && state.rec.id === h.get("book") && currentView() === "reader") return;
+  const n = ++routeNo;
   document.body.dataset.ready = "0";
   if (h.get("book")) {
-    if (state.rec && state.rec.id === h.get("book") && currentView() === "reader") {
-      document.body.dataset.ready = "1";
-      return;
-    }
     closeBook();
-    await showBook(h.get("book"));
+    await showBook(h.get("book"), n);
     return;
   }
   closeBook();
   showView("library");
   await renderLibrary();
   renderSites();
+  if (inPrivateWindow()) message(ERRORS.private, "warn");
   const url = h.get("url");
   if (url) {
     history.replaceState(null, "", location.pathname);
@@ -776,11 +845,12 @@ async function route() {
 }
 
 async function showMilestone() {
-  const n = pageCount ?? ((await browser.storage.local.get("pagesTurned")).pagesTurned || 0);
+  const n = (await browser.storage.local.get("pagesTurned")).pagesTurned || 0;
   maybeShowMilestone($("supportCard"), n, [500, 5000, 25000], (m) => `You've turned ${m.toLocaleString("en")} pages with Quire.`);
 }
 
 let scrubbing = false;
+let shownAt = ""; // where the slider stands for the page shown now
 
 function wire() {
   $("openBtn").addEventListener("click", () => $("file").click());
@@ -796,6 +866,8 @@ function wire() {
   });
   $("linkForm").addEventListener("submit", (e) => {
     e.preventDefault();
+    // On a phone, Firefox scrolls back to a field that has the focus, and so away from the message.
+    if (state.android) $("linkUrl").blur();
     const url = $("linkUrl").value.trim();
     let pattern;
     try {
@@ -821,14 +893,14 @@ function wire() {
   $("displayBtn").addEventListener("click", () => togglePanel("display"));
   $("fullBtn").addEventListener("click", toggleFull);
   for (const b of document.querySelectorAll("[data-close]")) b.addEventListener("click", () => { closePanels(); $("page").focus(); });
-  $("prevBtn").addEventListener("click", () => (state.book && state.book.rtl ? reader.next() : reader.prev()));
-  $("nextBtn").addEventListener("click", () => (state.book && state.book.rtl ? reader.prev() : reader.next()));
+  $("prevBtn").addEventListener("click", () => (reader.rtl ? reader.next() : reader.prev()));
+  $("nextBtn").addEventListener("click", () => (reader.rtl ? reader.prev() : reader.next()));
   $("backLinkBtn").addEventListener("click", () => reader.back());
   const scrub = $("scrub");
   scrub.addEventListener("input", () => { scrubbing = true; });
   scrub.addEventListener("change", async () => {
     scrubbing = false;
-    if (state.book) await reader.goToFraction(Number(scrub.value) / 1000);
+    if (state.book && scrub.value !== shownAt) await reader.goToFraction(Number(scrub.value) / 1000);
   });
   $("searchForm").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -850,8 +922,8 @@ function wire() {
   document.addEventListener("dragover", onDragOver);
   document.addEventListener("drop", onDrop);
   window.addEventListener("hashchange", route);
-  window.addEventListener("pagehide", flushSave);
-  document.addEventListener("visibilitychange", () => { if (document.hidden) flushSave(); });
+  window.addEventListener("pagehide", saveAll);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) saveAll(); });
   document.addEventListener("click", (e) => {
     // A click outside an open popover closes it.
     const pop = $("displayPanel");
@@ -874,7 +946,7 @@ async function init() {
   if (sortBy) $("sortBy").value = sortBy;
   showDisplay();
   wireSupportLinks();
-  renderMoreAddons($("moreAddons"));
+  renderMoreAddons($("moreAddons")).catch(() => {});
   wire();
   await route();
 }

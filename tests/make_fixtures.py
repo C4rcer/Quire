@@ -19,6 +19,12 @@ public domain in the USA, downloaded as they are).
                      only parses as HTML.
   quire-fixed.epub   EPUB 3 fixed layout, two pages of 600x800 and a picture as the third.
   quire-rtl.epub     page-progression-direction="rtl".
+  quire-arabic.epub  text that runs right to left (dir="rtl").
+  quire-odd.epub     one oddity a chapter: unclosed XHTML, damaged data, an SVG
+                     page, print styles, objects, a wrong UTF-16 label, a file
+                     listed twice, a rights.xml without DRM.
+  quire-backslash.epub, quire-password.epub
+                     a ZIP with backslashes in its names, one with a password.
   quire-drm.epub     a chapter listed as AES-encrypted in encryption.xml.
   not-an-epub.epub   plain text with an .epub name.
   no-package.epub    a zip without a container or package file.
@@ -396,6 +402,98 @@ def second():
     ])
 
 
+def arabic():
+    """Text that itself runs right to left (dir="rtl"), with no page-progression-direction to say so."""
+    items = [("nav", "nav.xhtml", "application/xhtml+xml", ' properties="nav"'),
+             ("a", "a.xhtml", "application/xhtml+xml", ""), ("b", "b.xhtml", "application/xhtml+xml", "")]
+    opf = simple_opf("Arabic Text", items, [("a", ""), ("b", "")]).replace("<dc:language>en<", "<dc:language>ar<")
+    line = " ".join(["".join(chr(c) for c in w) for w in
+                     ((0x643, 0x62A, 0x627, 0x628), (0x627, 0x644, 0x628, 0x62D, 0x631), (0x648, 0x627, 0x644, 0x645, 0x646, 0x627, 0x631, 0x629))] * 9)
+    body = lambda n: xhtml(f"Part {n}", "\n".join(f'<p id="p{n}{i:02}">{i}. {line}</p>' for i in range(40)), lang="ar").replace('xml:lang="ar"', 'xml:lang="ar" dir="rtl"')  # noqa: E731
+    write_epub(OUT / "quire-arabic.epub", [
+        ("META-INF/container.xml", CONTAINER.format(opf="content.opf")),
+        ("content.opf", opf),
+        ("nav.xhtml", nav_for([("a.xhtml", "Part A"), ("b.xhtml", "Part B")])),
+        ("a.xhtml", body(1)),
+        ("b.xhtml", body(2)),
+    ])
+
+
+ODD_SVG = """<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="300" height="400">
+<image id="inner" xlink:href="img/pic%20(1).png" width="300" height="300"/><text x="20" y="350">Drawn semaphore</text>
+<a xlink:href="style.xhtml"><rect id="tap" x="100" y="100" width="100" height="100" fill="#cc4422"/></a></svg>"""
+
+
+def odd():
+    """Books as careless tools make them: every chapter has one thing wrong with it, or one thing seldom seen."""
+    names = ["unclosed", "damaged", "drawing", "style", "label", "last"]
+    items = [("nav", "nav.xhtml", "application/xhtml+xml", ' properties="nav"')]
+    items += [(n, n + (".svg" if n == "drawing" else ".xhtml"), "image/svg+xml" if n == "drawing" else "application/xhtml+xml", "") for n in names]
+    items += [("pic", "img/pic%20(1).png", "image/png", ""), ("css", "main.css", "text/css", "")]
+    opf = simple_opf("Odd Pages", items, [(n, "") for n in names] + [("unclosed", "")])
+    unclosed = """<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title/></head>
+<body><a id="start"/><p id="u1">Salt & pepper on the first page.</p><div id="gap"/><p id="u2">The second paragraph.</p></body></html>"""
+    q, soft, acute = chr(0x2019), chr(0xAD), chr(0x301)
+    style = xhtml("Style", f"""<p id="quote">Once she said it wasn{q}t the hy{soft}phen{soft}ation of a cafe{acute} sign.</p>
+<div id="bracket">.</div><div id="imported">.</div><p id="printed">Not for paper only.</p>
+<object id="obj" data="img/pic%20(1).png" type="image/png">A red square</object>
+<object data="movie.swf" type="application/x-shockwave-flash"><p id="fallback">Words in place of a film.</p></object>
+<noscript><p id="noscript">Words for readers without scripts.</p></noscript>
+<p><a id="forged" data-quire-ext="https://outside.quire.test:8975/forged">A link without an address</a></p>""", css=("main.css",),
+                  head_extra='<link rel="stylesheet" media="print" href="print.css"/><style media="amzn-kf8">#printed { display: none }</style>')
+    label = xhtml("Label", '<p id="label">Saved in UTF-8, labelled otherwise.</p>').replace('encoding="UTF-8"', 'encoding="utf-16"')
+    nav = xhtml("Contents", '<nav epub:type="toc"><ol><li><p><a href="unclosed.xhtml">Unclosed</a></p></li><li><a href="style.xhtml">Style</a></li></ol></nav>')
+    path = OUT / "quire-odd.epub"
+    write_epub(path, [
+        ("META-INF/container.xml", CONTAINER.format(opf="content.opf")),
+        ("META-INF/rights.xml", "<rights>Sold without DRM.</rights>"),
+        ("content.opf", opf),
+        ("nav.xhtml", nav),
+        ("unclosed.xhtml", unclosed),
+        ("damaged.xhtml", xhtml("Damaged", paras(20))),
+        ("drawing.svg", ODD_SVG),
+        ("style.xhtml", style),
+        ("label.xhtml", label),
+        ("last.xhtml", xhtml("Last", '<p id="last">The last page.</p>')),
+        ("main.css", '@import url("more.css") screen;\n#bracket { background-image: url("img/pic (1).png"); }\n'),
+        ("more.css", '#imported { background-image: url(\'img/pic (1).png\'); }\n'),
+        ("print.css", "#printed { display: none; }\n"),
+        ("img/pic (1).png", png(60, 60, (200, 40, 40))),
+    ])
+    # Spoil the packed bytes of one chapter.
+    with zipfile.ZipFile(path) as z:
+        info = z.getinfo("damaged.xhtml")
+    data = bytearray(path.read_bytes())
+    at = info.header_offset + 30 + len(info.filename)
+    for i in range(at, at + info.compress_size):
+        data[i] = 0xFF
+    path.write_bytes(bytes(data))
+
+
+def renamed():
+    """The second book again: with backslashes in its ZIP, and marked as locked with a password."""
+    files = [("META-INF/container.xml", CONTAINER.format(opf="OEBPS/content.opf")),
+             ("OEBPS/content.opf", simple_opf("Backslash Book", [("c", "text/c.xhtml", "application/xhtml+xml", "")], [("c", "")])),
+             ("OEBPS/text/c.xhtml", xhtml("Only", "<h1>Only chapter</h1>" + paras(3)))]
+    path = OUT / "quire-backslash.epub"
+    write_epub(path, files)
+    data = path.read_bytes()
+    for name, _ in files:
+        data = data.replace(name.encode(), name.replace("/", "\\").encode())
+    path.write_bytes(data)
+    locked = OUT / "quire-password.epub"
+    write_epub(locked, files)
+    data = bytearray(locked.read_bytes())
+    for sig, flags in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        i = data.find(sig)
+        while i >= 0:
+            data[i + flags] |= 1
+            i = data.find(sig, i + 4)
+    locked.write_bytes(bytes(data))
+
+
 def broken_files():
     (OUT / "not-an-epub.epub").write_text("This is just text with an .epub name.\n", encoding="utf-8")
     with zipfile.ZipFile(OUT / "no-package.epub", "w") as z:
@@ -409,6 +507,9 @@ if __name__ == "__main__":
     rtl()
     drm()
     second()
+    arabic()
+    odd()
+    renamed()
     broken_files()
     for p in sorted(OUT.glob("*.epub")):
         print(f"{p.name:22} {p.stat().st_size:7} bytes")

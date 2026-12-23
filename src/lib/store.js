@@ -50,10 +50,6 @@ export function deleteFile(id) {
   return tx("readwrite", (s) => s.delete(id));
 }
 
-export function fileIds() {
-  return tx("readonly", (s) => s.getAllKeys());
-}
-
 export async function covers() {
   const map = new Map();
   await db().then((d) => new Promise((resolve, reject) => {
@@ -95,13 +91,6 @@ export async function saveBook(rec) {
   return rec;
 }
 
-export async function updateBook(id, patch) {
-  const rec = await getBook(id);
-  if (!rec) return null;
-  Object.assign(rec, patch);
-  return saveBook(rec);
-}
-
 export async function removeBook(id) {
   await browser.storage.local.remove(KEY + id);
   await deleteFile(id).catch(() => {});
@@ -110,8 +99,8 @@ export async function removeBook(id) {
 // ---------------------------------------------------------------- settings
 
 export const DEFAULTS = {
-  theme: "light", // light | sepia | dark | auto
-  font: "book", // book | serif | sans | mono-free
+  theme: "light", // light | sepia | dark
+  font: "book", // book | serif | sans
   size: 100, // percent
   lineHeight: 1.5, // 0 = the book's own
   margin: "medium", // small | medium | large
@@ -126,7 +115,7 @@ export const LINE_HEIGHTS = [0, 1.2, 1.35, 1.5, 1.7, 2];
 
 export function cleanSettings(s) {
   const o = { ...DEFAULTS, ...(s && typeof s === "object" ? s : {}) };
-  if (!["light", "sepia", "dark", "auto"].includes(o.theme)) o.theme = DEFAULTS.theme;
+  if (!["light", "sepia", "dark"].includes(o.theme)) o.theme = DEFAULTS.theme;
   if (!["book", "serif", "sans"].includes(o.font)) o.font = DEFAULTS.font;
   if (!SIZES.includes(Number(o.size))) o.size = DEFAULTS.size;
   o.size = Number(o.size);
