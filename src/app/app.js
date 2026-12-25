@@ -471,7 +471,7 @@ function onMove(loc, kind) {
   const where = b.spine[loc.spine];
   let text;
   if (where.fixed || where.type.startsWith("image/")) text = `${loc.spine + 1} of ${b.spine.length} \u00b7 ${pct}%`;
-  else if (state.settings.layout === "scroll") text = `${pct}% of the book`;
+  else if (reader.scrolls) text = `${pct}% of the book`;
   else text = `Page ${loc.page + 1} of ${loc.pages} \u00b7 ${pct}%`;
   $("where").textContent = text;
   $("where").dataset.page = String(loc.page);
@@ -590,7 +590,7 @@ function currentToc(loc) {
       if (!e.hash) cur = e;
       else {
         const p = reader.pageOfHash(e.hash);
-        const here = state.settings.layout === "scroll" ? Math.floor((reader.currentY() + 2) / reader.geom.h) : loc.page;
+        const here = reader.scrolls ? Math.floor((reader.currentY() + 2) / reader.geom.h) : loc.page;
         if (p <= here) cur = e;
       }
     }

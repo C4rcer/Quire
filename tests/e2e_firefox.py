@@ -2,7 +2,7 @@
 
   python tests/make_fixtures.py       (once; the files are in the repo)
   python tools/release.py build
-  python tests/e2e_firefox.py [main] [books] [odd] [turns] [private] [link] [phone]
+  python tests/e2e_firefox.py [main] [books] [odd] [boxes] [turns] [private] [link] [phone]
 
 Installs the built zip (extracted, by path) as a temporary add-on in throwaway
 headless, muted profiles. Books are opened the way a user opens them: the file
@@ -24,6 +24,10 @@ Sessions (all run when none is named):
   odd     text that runs right to left, and a book with one fault a chapter
           (unclosed XHTML, damaged data, an SVG page, print styles, objects,
           a wrong label, backslashes, a password); search in real-life text
+  boxes   a book of boxes that Firefox never breaks across pages, or that are
+          wider than one, read to the last letter in both layouts and two
+          window sizes: tables, cropping and scrolling boxes, vertical text,
+          lines placed by position, a folded part, late pictures
   turns   a chapter that loads slowly, going back meanwhile, two tabs, the
           touchpad, fingers, the slider, keys on buttons, fixed pages with
           Scroll chosen, a broken download
@@ -927,8 +931,9 @@ def next_page(fx, key="ArrowRight"):
 # Put into the unpacked copy of the add-on only: makes Quire's own page slow, or fail, when a test asks for it.
 HOOK = """import { Reader } from "/lib/reader.js";
 const on = document.documentElement.dataset;
-const { settle, open } = Reader.prototype;
-Reader.prototype.settle = async function (t) { if (on.slow) await new Promise((r) => setTimeout(r, Number(on.slow))); on.settled = String(Number(on.settled || 0) + 1); return settle.call(this, t); };
+const { settle, open, layout } = Reader.prototype;
+Reader.prototype.layout = function () { on.layouts = String(Number(on.layouts || 0) + 1); return layout.call(this); };
+Reader.prototype.settle = async function (t) { if (on.hasty) return; if (on.slow) await new Promise((r) => setTimeout(r, Number(on.slow))); on.settled = String(Number(on.settled || 0) + 1); return settle.call(this, t); };
 Reader.prototype.open = async function (...a) { if (on.fail) { delete on.fail; throw new Error("test"); } return open.apply(this, a); };
 const real = window.fetch;
 window.fetch = async (...a) => (on.breaks ? { ok: true, status: 200, url: a[0], headers: new Headers(), blob: () => Promise.reject(new TypeError("network")) } : real(...a));
@@ -1026,6 +1031,201 @@ def session_odd(unpacked):
         to_library(fx)
         open_file(fx, FIX / "quire-password.epub")
         check("a ZIP with a password is called locked, not damaged", "password" in lib_msg(fx), lib_msg(fx))
+    finally:
+        fx.quit()
+
+
+# ================================================================== boxes
+
+# Which letters are on the page: the first ("<") and the last (">") of every element that has an id and begins with text.
+LETTERS = """
+  const w = doc.documentElement.clientWidth, h = f.clientHeight, range = doc.createRange(), out = [];
+  const shown = (e, t, at) => {
+    range.setStart(t, at); range.setEnd(t, at + 1); const r = range.getClientRects()[0]; if (!r || !r.width) return false;
+    const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2, hit = x > 0 && x < w && y > 0 && y < h && doc.elementFromPoint(x, y);
+    return !!hit && (hit === e || e.contains(hit));
+  };
+  for (const e of doc.body.querySelectorAll('[id]')) {
+    const t = e.firstChild; if (!t || t.nodeType !== 3 || !t.data.trim()) continue;
+    if (arguments[0]) { out.push(e.id); continue; }
+    if (shown(e, t, 0)) out.push(e.id + '<');
+    if (shown(e, t, t.data.trimEnd().length - 1)) out.push(e.id + '>');
+  }
+  return out;"""
+
+
+def read_chapter(fx, key="ArrowRight", most=60):
+    """Turn pages from here until the next chapter begins. Returns what was never on a page, the pages it took, and what each showed."""
+    here, want, pages = fx.where()["chap"], set(fx.frame(LETTERS, True)), []
+    fx.frame("doc.body.sameChapter = true;")
+    for _ in range(most):
+        pages.append(fx.frame(LETTERS, False))
+        # A new chapter is there before Quire has laid it out: then its name is what to wait for.
+        moved = """const se = doc.scrollingElement, at = se.scrollLeft + ' ' + se.scrollTop;
+          return doc.body.sameChapter ? (at !== arguments[1] ? 'page' : null) : (document.getElementById('chapTitle').textContent !== arguments[0] ? 'chapter' : null);"""
+        was = fx.frame("return doc.scrollingElement.scrollLeft + ' ' + doc.scrollingElement.scrollTop;")
+        fx.key(key)
+        if wait(lambda: fx.frame(moved, here, was), 3, 0.03) != "page":
+            break
+    seen = {x for p in pages for x in p}
+    return sorted(i for i in want if not {i + "<", i + ">"} <= seen), len(pages), pages
+
+
+def session_boxes(unpacked):
+    (unpacked / "hook.js").write_text(HOOK, encoding="utf-8")
+    fx = Fx(unpacked)
+    book = FIX / "quire-boxes.epub"
+    try:
+        for size, name in (((1280, 900), "two pages side by side"), ((480, 800), "one narrow page")):
+            fx.d.set_window_size(*size)
+            fx.open_app()
+            open_file(fx, book)
+            toc_click(fx, "Long table")
+            fx.key("Escape")  # the contents panel covers part of the page
+            time.sleep(0.3)
+
+            # ------------------------------------------------ a long table
+            grid = fx.frame("""const x = (id) => { const r = doc.getElementById(id).getBoundingClientRect(); return [r.left, r.right, r.top, r.bottom].map(Math.round); };
+              return { head: ['ha', 'hb', 'hc'].map(x), rows: [1, 2, 3, 4, 5, 6].map((i) => ['a', 'b', 'c'].map((c) => x('r' + i + c))) };""")
+            missing, n, pages = read_chapter(fx)
+            check(f"{name}: a table longer than a page is read to its end", not missing and n > 1, [n, missing[:8]])
+            lefts = [[cell[0] for cell in row] for row in [grid["head"], *grid["rows"]]]
+            check(f"{name}: its columns stay columns under their headings", all(row == lefts[0] for row in lefts) and lefts[0][0] < lefts[0][1] < lefts[0][2], lefts)
+            tops = [row[0][2] for row in grid["rows"]]
+            check(f"{name}: with one line between two rows, and cells as high as their row",
+                  all(abs(a[0][3] - 1 - b[0][2]) <= 1 for a, b in zip(grid["rows"], grid["rows"][1:])) and all(len({c[2] for c in r}) == 1 and len({c[3] for c in r}) == 1 for r in grid["rows"]), [tops, grid["rows"]])
+            order = [i[:-1] for p in pages for i in p if i.endswith("<")]
+            spot = lambda i: next((k for k, p in enumerate(pages) if i + "<" in p), -1)  # noqa: E731
+            check(f"{name}: the rows come in order, the footer and the caption after the last one", [spot(f"r{i}a") for i in range(1, 91)] == sorted(spot(f"r{i}a") for i in range(1, 91))
+                  and spot("fa") >= spot("r90a") > spot("r1a") and spot("under") >= spot("r90a"), [spot("r90a"), spot("fa"), spot("under"), len(order)])
+
+            # ------------------------------------------ the other chapters
+            for chap, what in (("Boxes that crop", "boxes that crop, inline blocks and boxes placed by position are shown whole"),
+                               ("A box that scrolls", "so is a box with a scroll bar of its own"),
+                               ("Wide table", "all of the wide table, the long lines and the wide row can be read"),
+                               ("Table from Markdown", "a table that the book sets as a scrolling block is read to its end"),
+                               ("Long formula", "a formula wider than the page is shrunk until it fits"),
+                               ("Vertical text", "vertical text longer than a page is read in rows"),
+                               ("Placed lines", "a page of lines placed by position is read to its last line")):
+                at = fx.where()
+                if chap == "A box that scrolls":
+                    kept = fx.frame("return ['.peek', '.aside'].map((s) => Math.round(doc.querySelector(s).getBoundingClientRect().height));")
+                    check(f"{name}: a picture cropped on purpose and words for screen readers stay as they are", kept == [80, 1], kept)
+                if chap == "Wide table":
+                    over = fx.frame("""const most = parseFloat(getComputedStyle(doc.body).columnWidth) + 1;
+                      return [doc.querySelector('.goods'), doc.getElementById('long')].map((e) => Math.max(...[...e.getClientRects()].map((r) => r.width), e.scrollWidth) - most).filter((x) => x > 0);""")
+                    check(f"{name}: a table and a line that were wider than the page are no longer", not over, over)
+                if chap == "Wide table" and size[0] > 1000:
+                    lines = fx.frame("const r = doc.createRange(); return [...doc.querySelectorAll('.goods td')].map((c) => { r.selectNodeContents(c); return r.getClientRects().length; });")
+                    check(f"{name}: the words in the wide table stay in one piece", lines == [1] * 48, lines)
+                if chap == "Placed lines":
+                    check(f"{name}: no page can hold that one: it scrolls, and says so", "Page" not in at["text"] and "% of the book" in at["text"] and at["sh"] > at["h"] + 500, at)
+                if chap == "Table from Markdown":
+                    at5 = fx.frame("return [1, 2, 3, 4, 5].map((i) => [...'abcde'].map((c) => Math.round(doc.getElementById('q' + i + c).getBoundingClientRect().left)));")
+                    check(f"{name}: as a table, with its columns", all(row == at5[0] for row in at5) and at5[0] == sorted(set(at5[0])), at5)
+                if chap == "Long formula":
+                    check(f"{name}: for that a chapter needs no scrolling", at["text"].startswith("Page 1 of 1 "), at["text"])
+                    sizes = fx.frame("return [...doc.querySelectorAll('math')].map((m) => [parseFloat(win.getComputedStyle(m).fontSize) / parseFloat(win.getComputedStyle(doc.body).fontSize), m.scrollWidth - m.clientWidth]);")
+                    check(f"{name}: also one in a narrow box, and none of them grows", len(sizes) == 2 and all(0.5 <= size < 1 and over < 14 for size, over in sizes), sizes)
+                missing, n, _ = read_chapter(fx)
+                check(f"{name}: {what}", at["chap"] == chap and not missing and n > (0 if chap in ("Wide table", "Long formula") else 1), [at["chap"], n, missing[:8]])
+
+            # ------------------------------------------------ a folded part
+            check(f"{name}: after it, the next chapter has pages again", fx.where()["chap"] == "Folded part" and fx.where()["text"].startswith("Page 1 of 1 "), fx.where())
+            fx.d.switch_to.frame(fx.d.find_element(By.ID, "page"))
+            fx.d.find_element(By.ID, "more").click()
+            fx.d.switch_to.default_content()
+            wait(lambda: not fx.where()["text"].startswith("Page 1 of 1 "), 3)
+            missing, n, _ = read_chapter(fx)
+            check(f"{name}: a part that is unfolded adds its pages", not missing and n > 1, [n, missing[:8]])
+
+        # ------------------------------------------------------- pictures
+        fx.d.set_window_size(1280, 900)
+        fx.open_app()
+        hook(fx)
+        open_file(fx, book)
+        toc_click(fx, "Pictures")
+        want = fx.where()["text"]
+        toc_click(fx, "Title page")
+        fx.js("document.documentElement.dataset.hasty = '1';")
+        toc_click(fx, "Pictures")
+        wait(lambda: fx.where()["text"] == want, 3)
+        fx.key("ArrowRight")
+        time.sleep(0.3)
+        laid, at = fx.js("return document.documentElement.dataset.layouts;"), fx.where()
+        time.sleep(0.7)
+        check("and a chapter is not laid out again while nothing happens", fx.js("return document.documentElement.dataset.layouts;") == laid and fx.where() == at and at["page"] == 1, [laid, at])
+        fx.key("ArrowLeft")
+        time.sleep(0.2)
+        missing, n, _ = read_chapter(fx)
+        check("pictures that arrive after their chapter was put in place are counted", not missing and n > 2 and fx.where()["chap"] == "Title page", [want, n, missing])
+        fx.js("delete document.documentElement.dataset.hasty;")
+        middle = fx.frame("const r = doc.getElementById('big').getBoundingClientRect(); return [(r.left + r.right) / 2 / doc.documentElement.clientWidth, r.top / f.clientHeight];")
+        check("a title set in the middle of its page stays there", abs(middle[0] - 0.5) < 0.02 and 0.3 < middle[1] < 0.6, middle)
+
+        # ------------------------------------------ the chapter that scrolls
+        toc_click(fx, "Folded part")
+        fx.key("ArrowLeft")
+        wait(lambda: fx.where()["chap"] == "Placed lines", 3)
+        check("going back into it leads to its end", fx.visible("s70"), fx.where())
+        fx.key("ArrowLeft")
+        time.sleep(0.3)
+        up = fx.where()["top"]
+        tap = "const x = doc.documentElement.clientWidth * arguments[0]; doc.elementFromPoint(x, 300).dispatchEvent(new win.MouseEvent('click', { clientX: x, clientY: 300, detail: 1, bubbles: true, cancelable: true }));"
+        fx.frame(tap, 0.95)
+        time.sleep(0.3)
+        down = fx.where()["top"]
+        check("a click at the right edge moves down", down > up + 200 and fx.where()["chap"] == "Placed lines", [up, down])
+        wheel = "const e = new win.WheelEvent('wheel', { deltaY: arguments[0], bubbles: true, cancelable: true }); doc.body.dispatchEvent(e); return e.defaultPrevented;"
+        fx.key("Home")
+        time.sleep(0.4)
+        check("the wheel is left to Firefox until the end", fx.frame(wheel, 120) is False and fx.where()["chap"] == "Placed lines")
+        fx.key("End")
+        time.sleep(0.4)
+        fx.frame(wheel, 120)
+        wait(lambda: fx.where()["chap"] == "Folded part", 3)
+        check("and at the end it turns to the next chapter", fx.where()["chap"] == "Folded part" and fx.where()["top"] == 0, fx.where())
+
+        toc_click(fx, "Endless formula")
+        far = fx.frame("const se = doc.scrollingElement; se.scrollLeft = 1e6; return [se.scrollLeft, doc.getElementById('x200').getBoundingClientRect().right, doc.documentElement.clientWidth];")
+        check("a formula that no page can hold is scrolled sideways to its end", "% of the book" in fx.where()["text"] and far[0] > 200 and 0 < far[1] <= far[2] + 1, [far, fx.where()["text"]])
+
+        # ------------------------------------------------ places in a table
+        r = search(fx, "Dunmore Point, seen from the west wall")
+        fx.d.find_elements(By.CSS_SELECTOR, "#results a")[-1].click()
+        time.sleep(0.5)
+        check("a search result far down a long table is shown", highlight(fx)["on"] and fx.where()["page"] > 0, [r["info"], fx.where(), highlight(fx)])
+        fx.key("Escape")
+        # From here on only by turning the page: a place that nothing but the page itself tells.
+        fx.key("ArrowLeft")
+        time.sleep(0.3)
+        first = [i[:-1] for i in fx.frame(LETTERS, False) if i.startswith("r") and i.endswith("<")][0]
+        page = fx.where()["page"]
+        set_display(fx, "layout", "scroll")
+        there = fx.visible(first)
+        styles = fx.frame("return [...doc.body.querySelectorAll('[style]')].map((e) => e.getAttribute('style'));")
+        check("the Scroll layout shows the same row of it, as the table the book has", page > 0 and there and styles == ["margin: 0 auto"] and frame_style(fx, ".tides", "display") == "table", [page, first, there, styles])
+        set_display(fx, "layout", "pages")
+        check("and back in pages the table is on the page it was", fx.where()["page"] == page and fx.visible(first), [page, fx.where()])
+        fx.key("ArrowRight")
+        set_display(fx, "layout", "scroll")
+        fx.key("ArrowRight")
+        time.sleep(0.4)
+        top = fx.where()["top"]
+        for w in (1100, 1000, 1280):
+            fx.d.set_window_size(w, 900)
+            time.sleep(0.4)
+        check("in the Scroll layout a new window size does not move the text up or down", abs(fx.where()["top"] - top) < 40, [top, fx.where()["top"]])
+
+        # ------------------------------------------------- the scroll layout
+        toc_click(fx, "Boxes that crop")
+        lost = {}
+        for _ in range(6):
+            chap = fx.where()["chap"]
+            missing, _, _ = read_chapter(fx)
+            if missing:
+                lost[chap] = missing[:8]
+        check("in the Scroll layout those boxes, the wide table and the vertical text are shown whole too", not lost and fx.where()["chap"] == "Placed lines", [lost, fx.where()["chap"]])
     finally:
         fx.quit()
 
@@ -1234,6 +1434,7 @@ def session_turns(unpacked):
         fx.js("document.getElementById('linkUrl').scrollIntoView({ block: 'center' });")
         far = fx.js("return document.getElementById('shelf').getBoundingClientRect().top;")
         fx.d.find_element(By.ID, "linkUrl").send_keys("ftp://example.com/book.epub")
+        time.sleep(0.1)  # Firefox scrolls to the cursor a frame after the typing: a click within that frame is no person's
         fx.d.find_element(By.ID, "linkGo").click()
         time.sleep(0.4)
         check("a message for someone far down the page comes into view", far < -100 and "https://" in lib_msg(fx) and msg_in_view(fx), [far, lib_msg(fx)])
@@ -1287,7 +1488,7 @@ def session_private(unpacked):
         fx.quit()
 
 
-SESSIONS = {"main": session_main, "books": session_books, "odd": session_odd, "turns": session_turns, "private": session_private,
+SESSIONS = {"main": session_main, "books": session_books, "odd": session_odd, "boxes": session_boxes, "turns": session_turns, "private": session_private,
             "link": session_link, "phone": session_phone}
 
 

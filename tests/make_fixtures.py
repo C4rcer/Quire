@@ -23,6 +23,10 @@ public domain in the USA, downloaded as they are).
   quire-odd.epub     one oddity a chapter: unclosed XHTML, damaged data, an SVG
                      page, print styles, objects, a wrong UTF-16 label, a file
                      listed twice, a rights.xml without DRM.
+  quire-boxes.epub   one kind of box a chapter that Firefox never breaks across
+                     pages, or that is wider than one: long and wide tables,
+                     boxes that crop or scroll, vertical text, lines placed by
+                     position, a folded part, pictures.
   quire-backslash.epub, quire-password.epub
                      a ZIP with backslashes in its names, one with a password.
   quire-drm.epub     a chapter listed as AES-encrypted in encryption.xml.
@@ -472,6 +476,68 @@ def odd():
     path.write_bytes(bytes(data))
 
 
+BOXES_CSS = """
+.tides { border-collapse: collapse; caption-side: bottom; }
+.tides td, .tides th { border: 1px solid #777; padding: 3px 8px; }
+.crop { overflow: hidden; }
+.slab { display: inline-block; width: 100%; }
+.pinned { position: absolute; width: 100%; }
+.glass { height: 8em; overflow: auto; border: 1px solid #999; }
+.peek { height: 80px; overflow: hidden; }
+.clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.lazy { content-visibility: auto; contain-intrinsic-size: auto 50px; }
+.aside { position: absolute; width: 1px; height: 1px; overflow: hidden; }
+.goods td { border: 1px solid #777; padding: 4px; }
+.shelf { display: flex; }
+.shelf div { flex: none; width: 160px; }
+.slot { overflow-x: auto; }
+.slot p, #long { white-space: nowrap; }
+.slot code { white-space: pre; overflow-wrap: normal; }
+.readme { display: block; width: 100%; overflow: auto; border-collapse: collapse; }
+.upright { writing-mode: vertical-rl; }
+.line { position: absolute; margin: 0; left: 24px; }
+.title { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; }
+"""
+
+
+def boxes():
+    """What Firefox never breaks across pages, each kind longer than a page, and what is wider than one."""
+    harbors = ["Aldermouth", "Brackwater", "Cold Harbor", "Dunmore Point", "Eastquay", "Farrow Sound", "Greywick"]
+    rows = "\n".join(f'<tr><td id="r{i}a">{i}</td><td id="r{i}b">{harbors[i % 7]}, seen from the {("north", "east", "south", "west")[i % 4]} wall{" at the turn of the tide" * (i % 3)}</td>'
+                     f'<td id="r{i}c">{i * 7 % 90 + 10} feet</td></tr>' for i in range(1, 91))
+    table = f"""<h1 id="top">Tides</h1><table class="tides" style="margin: 0 auto"><caption id="under">All depths at low water</caption>
+<thead><tr><th id="ha">No.</th><th id="hb">Harbor</th><th id="hc">Depth</th></tr></thead>
+<tfoot><tr><td id="fa">All</td><td id="fb">Ninety harbors</td><td id="fc">deep</td></tr></tfoot>
+<tbody>{rows}</tbody></table><p id="after">After the table.</p>"""
+    crops = (f'<h1>Crops</h1><div class="crop"><section class="crop">{paras(16)}</section></div><div class="slab">{paras(16, 17)}</div><div class="pinned">{paras(16, 33)}</div>')
+    listing = "".join(f'<span id="c{i}">step {i}: lamp.turn({i * 6}) # and wait for the flash</span>\n' for i in range(1, 121))
+    glass = f"""<h1>Glass</h1><pre class="glass">{listing}</pre><div class="peek"><img src="pic.png" alt=""/></div>
+<span class="aside">Only for those who listen, and long enough to need several lines</span>
+<p class="clamp" id="clamp">{WORDS.strip()} {WORDS.strip()}</p><div class="lazy">{paras(12)}</div>"""
+    goods = ["Administration", "Manufacturing", "Transportation", "Entertainment", "Extraordinary", "Understanding"]
+    wide = ('<h1>Goods</h1><table class="goods">' + "".join("<tr>" + "".join(f'<td id="g{r}{c}">{goods[(r + c) % 6]}</td>' for c in range(6)) + "</tr>" for r in range(8))
+            + f'</table><p id="long">{WORDS.strip()}</p><div class="shelf">' + "".join(f'<div id="w{i}">Shelf {i}</div>' for i in range(1, 9))
+            + f'</div><div class="slot"><p id="log">{WORDS.strip()}</p></div><pre class="slot"><code id="url">https://example.com/{"a1b2c3d4" * 25}</code></pre>' + paras(2))
+    readme = "<h1>Readme</h1>" + '<table class="readme">' + "".join("<tr>" + "".join(f'<td id="q{r}{"abcde"[c]}">{goods[(r + c) % 6]} {r}</td>' for c in range(5)) + "</tr>" for r in range(1, 61)) + "</table>" + paras(2)
+    formula = lambda n, x="x": ('<math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mrow>'  # noqa: E731
+                                + "<mo>+</mo>".join(f'<mi id="{x}{i}">{x}</mi>' for i in range(1, n + 1)) + "</mrow></math>")
+    placed = "".join(f'<p class="line" id="s{i}" style="top: {i * 30}px">Line {i} of a page that was made from a PDF.</p>' for i in range(1, 71))
+    folded = f'<h1>Folded</h1>{paras(2)}<details><summary id="more">Answers</summary>{paras(40, 3)}</details>'
+    pictures = "<h1>Pictures</h1>" + "".join(f'<p id="k{i}">Picture {i}.</p><div><img src="pic.png?{i}" alt=""/></div>' for i in range(1, 9)) + paras(4)
+    chapters = [("table", "Long table", table), ("crops", "Boxes that crop", crops), ("glass", "A box that scrolls", glass), ("wide", "Wide table", wide),
+                ("readme", "Table from Markdown", readme),
+                ("formula", "Long formula", f'<h1>Sums</h1>{paras(1)}{formula(26)}<div style="width: 200px">{formula(12, "y")}</div>{paras(1, 2)}'),
+                ("upright", "Vertical text", f'<h1>Upright</h1><div class="upright">{paras(30)}</div>'), ("placed", "Placed lines", placed),
+                ("folded", "Folded part", folded), ("pictures", "Pictures", pictures), ("title", "Title page", '<h1 id="big">The Keeper</h1><p id="by">by nobody</p>'),
+                ("last", "Last chapter", '<p id="last">The last page.</p>'), ("endless", "Endless formula", f"{paras(1)}{formula(200)}{paras(1, 2)}")]
+    items = [("nav", "nav.xhtml", "application/xhtml+xml", ' properties="nav"'), ("css", "boxes.css", "text/css", ""), ("pic", "pic.png", "image/png", "")]
+    items += [(n, n + ".xhtml", "application/xhtml+xml", "") for n, _, _ in chapters]
+    files = [("META-INF/container.xml", CONTAINER.format(opf="content.opf")), ("content.opf", simple_opf("Tall Boxes", items, [(n, "") for n, _, _ in chapters])),
+             ("nav.xhtml", nav_for([(n + ".xhtml", t) for n, t, _ in chapters])), ("boxes.css", BOXES_CSS), ("pic.png", png(300, 420, (60, 110, 140)))]
+    files += [(n + ".xhtml", xhtml(t, b, css=("boxes.css",)).replace("<body>", '<body class="title">' if n == "title" else "<body>")) for n, t, b in chapters]
+    write_epub(OUT / "quire-boxes.epub", files)
+
+
 def renamed():
     """The second book again: with backslashes in its ZIP, and marked as locked with a password."""
     files = [("META-INF/container.xml", CONTAINER.format(opf="OEBPS/content.opf")),
@@ -509,6 +575,7 @@ if __name__ == "__main__":
     second()
     arabic()
     odd()
+    boxes()
     renamed()
     broken_files()
     for p in sorted(OUT.glob("*.epub")):

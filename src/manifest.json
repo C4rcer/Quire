@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Quire: EPUB Reader",
   "short_name": "Quire",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Read EPUB books in Firefox, offline. Open or drop a file and Quire keeps your library and your place. No account, no server. Free, no ads, no tracking.",
   "browser_specific_settings": {
     "gecko": {

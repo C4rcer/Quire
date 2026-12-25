@@ -5,6 +5,7 @@
 // time. In the scroll layout the chapter scrolls down instead.
 
 import { parseChapter, prepareChapter, bodyOf, textNodes, nodePath, nodeAt } from "./chapter.js";
+import { Fit } from "./fit.js";
 import { NS } from "./epub.js";
 
 const SVG_TYPE = "image/svg+xml";
@@ -46,6 +47,9 @@ export class Reader {
     this.page = 0;
     this.pages = 1;
     this.body = null;
+    this.fit = null; // what was changed so that the chapter's boxes fit the page
+    this.noPages = false; // the chapter has something that no page can hold: it scrolls instead
+    this.sideways = false; // the scrolling chapter has something wider than the frame
     this.nodesCache = null;
     this.token = 0;
     this.history = [];
@@ -91,7 +95,12 @@ export class Reader {
 
   /** Is the chapter shown as one long column to scroll through? */
   get scrolls() {
-    return this.settings.layout === "scroll" && !this.single;
+    return (this.settings.layout === "scroll" || this.noPages) && !this.single;
+  }
+
+  /** Do swipes and clicks at the edges turn pages? Not where the user chose to scroll, or has to scroll sideways. */
+  get turns() {
+    return !this.scrolls || (this.noPages && !this.sideways);
   }
 
   /** Does the next page lie to the left? */
@@ -115,6 +124,7 @@ export class Reader {
     this.token++;
     this.book = null;
     this.body = null;
+    this.fit = null;
     this.nodesCache = null;
     this.spine = -1;
     this.item = null;
@@ -145,6 +155,10 @@ export class Reader {
     d.addEventListener("scroll", () => this.onScroll(), { passive: true });
     d.addEventListener("dragover", (e) => this.hooks.onDrag && this.hooks.onDrag(e));
     d.addEventListener("drop", (e) => this.hooks.onDrop && this.hooks.onDrop(e));
+    // What makes a chapter longer after it was laid out: a late picture or video, a <details> that opens.
+    // Not a style sheet: Quire's own one "loads" with every layout.
+    const grown = (e) => { if (!this.busy && this.body && this.body.contains(e.target) && e.target.localName !== "style") this.onResize(); };
+    for (const type of ["load", "loadedmetadata", "toggle"]) d.addEventListener(type, grown, true);
     let touch = null;
     d.addEventListener("touchstart", (e) => {
       const t = e.changedTouches[0];
@@ -157,7 +171,7 @@ export class Reader {
       const dx = t.clientX - touch.x;
       const dy = t.clientY - touch.y;
       touch = null;
-      if (!this.book || !this.item || this.scrolls || this.selecting()) return;
+      if (!this.book || !this.item || !this.turns || this.selecting()) return;
       if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
         this.swiped = Date.now();
         if ((dx < 0) !== this.rtl) this.next();
@@ -198,7 +212,7 @@ export class Reader {
     let zone = "middle";
     if (x < w * 0.25) zone = "left";
     else if (x > w * 0.75) zone = "right";
-    if (!this.scrolls && zone !== "middle") {
+    if (this.turns && zone !== "middle") {
       this.clickTurn = (zone === "right") !== this.rtl ? () => this.next() : () => this.prev();
       this.clickTurn();
     }
@@ -206,10 +220,13 @@ export class Reader {
   }
 
   onWheel(e) {
-    if (!this.book || !this.item || this.scrolls || e.ctrlKey) return;
+    if (!this.book || !this.item || e.ctrlKey) return;
+    const down = Math.abs(e.deltaY) > Math.abs(e.deltaX);
+    const d = down ? e.deltaY : e.deltaX;
+    // Firefox scrolls through what scrolls. At the end of a chapter that had to, the wheel goes on turning pages.
+    if (this.scrolls && !(this.noPages && down && this.atEdge(d))) return;
     e.preventDefault();
     const now = Date.now();
-    const d = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
     // A touchpad sends many small steps: they add up until the fingers rest.
     if (now - this.wheelLast > 600) this.wheelSum = 0;
     this.wheelLast = now;
@@ -342,6 +359,7 @@ export class Reader {
     for (const a of [...body.attributes]) if (a.namespaceURI && a.namespaceURI !== NS.xhtml) body.removeAttributeNode(a);
     html.replaceChild(body, d.body);
     this.body = body;
+    this.fit = new Fit(body);
     this.nodesCache = null;
     this.rtlText = null;
     this.viewport = srcDoc.quireViewport || null;
@@ -410,7 +428,7 @@ export class Reader {
     const s = this.settings;
     const t = themeColors(s.theme);
     const { w, h } = this.frameSize();
-    this.geom = { w, h, px: 0, py: 0, cols: 1 };
+    this.geom = { w, h, px: 0, py: 0, cols: 1, colW: w, colH: h };
     const fs = 16 * (s.size / 100);
     const out = [];
     out.push(`:root { color-scheme: ${t.dark ? "dark" : "light"}; }`);
@@ -470,18 +488,21 @@ export class Reader {
     }
     out.push(`pre { white-space: pre-wrap !important; overflow-wrap: anywhere; }`);
     out.push(`img, svg, video, canvas, table { max-width: 100% !important; }`);
+    out.push(`body * { column-span: none !important; content-visibility: visible !important; }`); // all of it has to be measured
     out.push(`body { overflow-wrap: break-word; -webkit-text-size-adjust: none; text-size-adjust: none; }`);
     out.push(`a[data-quire-href], a[data-quire-ext] { cursor: pointer; }`);
 
     const minPad = Math.round(Math.max(14, w * (MARGINS[s.margin] || MARGINS.medium)));
     const py = Math.round(Math.max(18, Math.min(64, h * 0.055)));
     const maxCol = Math.round(fs * 38);
-    if (s.layout === "scroll") {
+    if (this.scrolls) {
       const px = Math.max(minPad, Math.round((w - maxCol) / 2));
-      this.geom = { w, h, px, py, cols: 1 };
-      out.push(`html { height: auto !important; overflow-x: hidden !important; overflow-y: auto !important; margin: 0 !important; padding: 0 !important; columns: auto !important; }`);
-      out.push(`body { box-sizing: border-box !important; width: auto !important; max-width: none !important; height: auto !important; min-height: 100vh;` +
-        ` margin: 0 !important; padding: ${py}px ${px}px ${py * 2}px !important; columns: auto !important; }`);
+      this.geom = { w, h, px, py, cols: 1, colW: w - 2 * px, colH: Infinity };
+      out.push(`html { height: auto !important; overflow-x: ${this.sideways ? "auto" : "hidden"} !important; overflow-y: auto !important; margin: 0 !important;` +
+        ` padding: 0 !important; columns: auto !important; writing-mode: horizontal-tb !important; }`);
+      out.push(`body { box-sizing: border-box !important; width: auto !important; max-width: none !important; height: auto !important; min-height: 100vh; max-height: none !important;` +
+        ` margin: 0 !important; padding: ${py}px ${px}px ${py * 2}px !important; columns: auto !important; writing-mode: horizontal-tb !important; overflow: visible !important;` +
+        ` position: relative !important; inset: auto !important; transform: none !important; float: none !important; }`);
       return out.join("\n");
     }
     const cols = s.spread && w >= 900 && w > h * 1.15 ? 2 : 1;
@@ -491,7 +512,7 @@ export class Reader {
     const gap = 2 * px;
     const colW = Math.floor((w - 2 * px - (cols - 1) * gap) / cols) - 1;
     const colH = h - 2 * py;
-    this.geom = { w, h, px, py, cols };
+    this.geom = { w, h, px, py, cols, colW, colH };
     // Columns run the way the text does, and so does the scrolling that shows them.
     out.push(`html, body { direction: ${this.rtlText ? "rtl" : "ltr"} !important; }`);
     out.push(`html { width: 100% !important; height: 100% !important; max-width: none !important; overflow: hidden !important; margin: 0 !important; padding: 0 !important;` +
@@ -509,13 +530,39 @@ export class Reader {
     const d = this.doc;
     if (!d || !this.body) return;
     const user = d.getElementById("quire-user");
+    this.fit.undo();
+    this.noPages = false;
+    this.sideways = false;
     if (this.rtlText === null) {
       user.textContent = "";
       this.rtlText = this.win.getComputedStyle(this.body).direction === "rtl";
     }
     user.textContent = this.userCss();
     d.documentElement.style.removeProperty("visibility");
+    if (!this.single) this.fitBoxes(user);
     this.countPages();
+  }
+
+  /** Nothing of a chapter may stay out of sight: make its boxes fit, and scroll through what still doesn't. */
+  fitBoxes(user) {
+    const { w, h, px, colW, colH } = this.geom;
+    const se = this.doc.scrollingElement || this.doc.documentElement;
+    se.scrollTop = 0; // everything is measured from the start; whoever asked for the layout goes to the place next
+    se.scrollLeft = 0;
+    this.fit.run({ w: colW, h: colH, side: px, bottom: h });
+    if (this.scrolls) {
+      if (se.scrollWidth > se.clientWidth && this.fit.cutOff(this.textNodes(), { right: w })) {
+        this.sideways = true;
+        user.textContent = this.userCss();
+      }
+      // When the window changes, the text stays as it is until Quire has looked up the place in it.
+      this.fit.set(this.body, { width: se.clientWidth + "px" });
+    } else if (this.fit.tooWide || (se.scrollHeight > h + 1 && this.fit.cutOff(this.textNodes(), { bottom: h }))) {
+      this.fit.undo();
+      this.noPages = true;
+      user.textContent = this.userCss();
+      this.fitBoxes(user);
+    }
   }
 
   countPages() {
@@ -536,7 +583,7 @@ export class Reader {
       this.pages = 1;
       return;
     }
-    if (this.settings.layout === "scroll") {
+    if (this.scrolls) {
       const vh = this.geom.h;
       this.pages = Math.max(1, Math.ceil((se.scrollHeight - 2) / vh));
       return;
@@ -569,27 +616,30 @@ export class Reader {
     // A chapter on its way in is laid out for the new size when it is ready.
     if (!this.book || this.spine < 0 || this.busy) return;
     const a = this.keepPlace();
+    const was = a && this.rectAt(a);
     this.layout();
     if (a) this.goTarget({ anchor: a });
     else this.goPage(Math.min(this.page, this.pages - 1));
+    if (was && this.scrolls) {
+      // Where it was on the screen, so that nothing jumps.
+      const r = this.rectAt(a);
+      this.goScroll(this.currentY() + r.top - Math.max(0, Math.min(was.top, this.geom.h / 2)));
+    }
     this.emit();
   }
 
   async applySettings(settings) {
     const old = this.settings;
+    // The place has to be looked up in the layout it is shown in. A chapter on its way in has its own to go to.
+    if (this.book && this.spine >= 0 && !this.busy) this.keepPlace();
     this.settings = settings;
     await this.settled();
     if (!this.book || this.spine < 0) return;
     if (old && old.bookStyles !== settings.bookStyles) {
-      const a = this.keepPlace();
       this.putBookCss();
       this.rtlText = null;
-      this.layout();
+      await this.relayout();
       await this.settle(this.token);
-      this.countPages();
-      if (a) this.goTarget({ anchor: a });
-      this.emit();
-      return;
     }
     await this.relayout();
   }
@@ -639,8 +689,13 @@ export class Reader {
 
   goRect(r) {
     if (!r) return false;
-    if (this.scrolls) this.goScroll(this.pageOfRect(r));
-    else this.goPage(this.pageOfRect(r));
+    if (!this.scrolls) {
+      this.goPage(this.pageOfRect(r));
+      return true;
+    }
+    this.goScroll(this.pageOfRect(r));
+    const { w, px } = this.geom;
+    if (this.sideways && (r.left < 0 || r.right > w)) this.doc.documentElement.scrollLeft += r.left < 0 ? r.left - px : Math.min(r.right - w + px, r.left - px);
     return true;
   }
 
@@ -787,6 +842,12 @@ export class Reader {
     return this.scrolls && se.scrollTop > 2;
   }
 
+  /** Is a scrolling chapter at its end (`d` above 0) or at its start? */
+  atEdge(d) {
+    const se = this.doc.scrollingElement || this.doc.documentElement;
+    return d > 0 ? se.scrollTop >= se.scrollHeight - this.geom.h - 2 : se.scrollTop <= 2;
+  }
+
   async chapterStart() {
     await this.display(this.spine, { page: 0 });
   }
@@ -839,20 +900,35 @@ export class Reader {
     return this.nodesCache;
   }
 
-  /** The first character shown on the current page: { path, offset } from the body. */
+  /** The first character shown on the current page, or after it if there is no text on it: { path, offset } from the body. */
   anchor() {
     if (!this.body || !this.item || this.single) return null;
     const d = this.doc;
     const se = d.scrollingElement || d.documentElement;
     const scroll = this.scrolls;
     const start = scroll ? se.scrollTop + 1 : this.page * this.geom.w + 1;
+    const end = start + (scroll ? this.geom.h : this.geom.w) - 2;
     const after = (r) => (scroll ? r.bottom + se.scrollTop > start : this.endOf(r) > start);
+    const before = (r) => (scroll ? r.top + se.scrollTop < end : this.startOf(r) < end);
     const range = d.createRange();
+    let next = null;
+    let beyond = 0;
     for (const n of this.textNodes()) {
       if (!n.data.trim()) continue;
       range.selectNodeContents(n);
       const rects = range.getClientRects();
       if (!rects.length || !after(rects[rects.length - 1])) continue;
+      if (!before(rects[0])) {
+        // The caption or the footer of a table can come before rows that are shown above it.
+        next = next || n;
+        if (++beyond < 60) continue;
+        break;
+      }
+      next = n;
+      break;
+    }
+    if (next) {
+      const n = next;
       let lo = 0;
       let hi = n.data.length - 1;
       while (lo < hi) {

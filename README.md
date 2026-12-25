@@ -41,6 +41,9 @@ unit a book is sewn from. The slug and the guid both returned 404 on AMO on
   PageUp/PageDown, Space, the mouse wheel, a click in the outer quarters of the
   page, a swipe; Home/End for the chapter's first and last page; `[` `]` for
   chapters. Or one scrolling page per chapter.
+- **All of the text, whatever box it is in**: tables, code and framed parts
+  longer than a page continue on the next one, and what is wider than the page is
+  made to fit. See [Boxes that don't fit](#boxes-that-dont-fit).
 - **Table of contents** from the EPUB 3 nav or the EPUB 2 NCX, with the
   chapter you are in marked, plus the book's details.
 - **Search** across the whole book, accents and case ignored, across tag
@@ -86,6 +89,37 @@ Before a chapter goes in, `lib/chapter.js` cleans it:
 
 The E2E checks that a book with a script, a remote picture, a remote style
 picture, an iframe, an object and a meta refresh sends no request at all.
+
+## Boxes that don't fit
+
+Quire's pages are CSS columns, and there are boxes that Firefox never breaks across
+columns: tables, boxes that crop or scroll what is in them, inline blocks, boxes placed
+by position. (Seen on Firefox 147. Ordinary blocks, lists, floats, and most flex boxes
+and grids do break.) When one was taller than a page, 0.1.1 showed its first page and
+left the rest out, and nothing on the screen said so. Since 0.1.2, `lib/fit.js` looks at
+every box after each layout:
+
+- **Taller than the page**: boxes that crop or scroll are opened, inline blocks become
+  blocks, boxes placed by position go back into the text, and a `<body>` that is itself a
+  flex box or a grid becomes a plain one. A table becomes rows of blocks that keep the
+  widths, lines and alignment of its cells; its footer, and a caption meant to go below
+  it, still come last.
+- **Wider than the page**: a table's columns keep their shares while its text shrinks, to
+  no less than 60%; words that still don't fit are broken. Formulas shrink to no less
+  than half. Long lines wrap, boxes that cut them off are opened, and rows and grids go
+  one below the other.
+- **Vertical text** longer than a page is set in rows.
+- **What still doesn't fit** (a page made of lines placed by position, a very long
+  formula) makes that one chapter scroll, sideways too if it has to. The keys, swipes and
+  clicks work as before, and the next chapter has pages again.
+
+What is cropped or hidden on purpose stays so: the edge of a picture, a heading hidden
+behind a logo, words for screen readers. The changes go into the `style` attributes of
+the chapter's own elements and are taken back before the next layout. No element is added
+or moved, so saved places and search results still fit.
+
+A picture that arrives late, or a part of the chapter that the reader unfolds, is counted
+too.
 
 ## Reading the file
 
@@ -171,6 +205,17 @@ answers others with a CORS network error), so Quire has
   selects the word under it, and the new page may have a link right there. So
   quick clicks at the page's edge repeat the page turn (`clickTurn` in
   `lib/reader.js`), and a double click elsewhere still selects a word.
+- `load` fires on a `<style>` element each time its text is set, and a listener on
+  the document that captures sees it. Quire sets its own at every layout, so the
+  listener for late pictures leaves style sheets out.
+- The document's scroll position outlives the chapter: put a new `<body>` in and it
+  is still scrolled down, so everything is measured from the top first.
+- A part with `content-visibility: auto` isn't laid out until it comes near the
+  screen: a chapter made of such parts counted 2 pages instead of 15. The book
+  frame switches it off.
+- In the scroll layout Firefox wraps the text anew as soon as the window changes,
+  before any script can look up the place in the old layout. So the text has a fixed
+  width there too, until Quire has looked.
 - Firefox for Android scrolls back to a text field that has the focus when a
   prompt closes, away from a message shown further up. On a phone the address
   field gives up the focus when its form is sent.
@@ -181,7 +226,8 @@ Listed for Firefox for Android too (`gecko_android`, 142.0). Tested by hand on
 the Android emulator (Android 16, x86_64) with Firefox for Android 162, with a
 debug copy under its own gecko id (`quire-debug@test.local`), driven over adb.
 
-Checked on 2026-12-23 with 0.1.1:
+Checked on 2026-12-23 with 0.1.1 (0.1.2 changes how a chapter is laid out; that was
+tested on a computer in windows as small as a phone, not on the emulator):
 
 - Quire opens from Firefox's menu under Extensions. The books and the places in
   them kept by 0.1.0 are still there.
@@ -237,6 +283,7 @@ src/                      everything that ships
   lib/epub.js             package, spine, table of contents, cover, DRM check, font de-obfuscation
   lib/chapter.js          parsing and cleaning a chapter, blob URLs, search, node paths
   lib/reader.js           the book frame: layout, pages, places, links, highlights
+  lib/fit.js              makes tables and other boxes fit the page
   lib/store.js            IndexedDB files, book records, settings
   shared/support.*        Ko-fi pill + one-time milestone card (from the template)
   shared/more-addons.*    "More free add-ons" card + rate link (same file in every add-on)
@@ -255,7 +302,7 @@ tools/release.py          build / lint / submit / status / contrib / screenshots
 python tools/release.py lint                 # build + web-ext lint the zip (expect 0/0/0)
 python -m pip install selenium pillow        # once, ideally in a venv, for the tests
 python tests/make_fixtures.py                # regenerate the self-made fixtures (deterministic)
-python tests/e2e_firefox.py                  # all seven sessions
+python tests/e2e_firefox.py                  # all eight sessions
 python tests/e2e_firefox.py books            # one session by name
 python tests/screenshots.py                  # regenerate store screenshots (needs tests/demo/books)
 ```
@@ -268,16 +315,18 @@ The E2E installs the extracted built zip in throwaway headless, muted Firefox
 profiles and serves books from `tests/server.py` under made-up host names
 (`network.dns.localDomains`). Never run it against a real profile.
 
-To save time, `main link`, `books private phone` and `odd turns` can run at the
-same time in three terminals: only `main` and `link` start the test server.
+To save time, `main link`, `books private phone`, `odd turns` and `boxes` can run at
+the same time in four terminals: only `main` and `link` start the test server.
 
-Result on Firefox 147.0.3 (2026-12-23, version 0.1.1): 239 of 239.
+Result on Firefox 147.0.3 (2026-12-25, version 0.1.2): 291 of 291. The `boxes` session
+run on 0.1.1 fails 31 of its 52 checks.
 
 | Session | Checks | What it covers |
 | --- | --- | --- |
 | `main` | 112 | Manifest permissions; the toolbar button opens Quire's page and goes back to the open one. Opening an EPUB 3 book with the picker: library record, cover, title. The sandbox: no script runs (inline, `on*`, `javascript:`), no remote picture, style picture, frame, object or refresh is fetched, the book's own pictures, fonts and `@import`ed styles show. Pages: two columns on a wide screen, arrow keys, Space, PageDown, real key presses, the wheel, clicks on the edges, End, the last page scrolled fully into place, chapter to chapter both ways. Links in the book and Back, web links in a new tab. Contents (nested, with the book's details) and the current chapter. Search across chapters, accents and case, matches highlighted. Every display setting, and the place kept through several changes in a row. The place saved as you read and kept after a reload, from the library and in a new tab; the position slider. Obfuscated fonts restored. Ko-fi pill, thank-you card, "More free add-ons". |
 | `books` | 40 | EPUB 2 with an NCX; Project Gutenberg's Alice as EPUB 3 and EPUB 2; a fixed-layout book with an image page; a right-to-left book (keys and clicks reversed); a DRM book, a file that is not an EPUB, an EPUB without a package; several files at once; a dropped file; sorting and two-click Remove; the stored copy gone and the file opened again at the same place. |
 | `odd` | 27 | Text that itself runs right to left: every paragraph shown, the last page, the place kept. A book with one fault a chapter: unclosed XHTML, damaged data, an SVG page, names with brackets, print and Kindle styles, `<object>` and `<noscript>`, a wrong UTF-16 label, a file listed twice, a rights.xml without DRM. Search through curly quotes, soft hyphens, separate accents, Korean and ligatures. Backslashes in the ZIP, a ZIP with a password. |
+| `boxes` | 52 | A book of what Firefox doesn't break across pages, on a wide screen and at 480 px: a table of 90 rows with its columns, lines, footer and caption; boxes that crop, scroll or clamp, inline blocks, boxes placed by position; a table, a row and lines wider than the page; a table as Markdown tools set it; formulas; vertical text; a page of placed lines that scrolls. Every one is read to its last letter by turning pages. An unfolded part and late pictures are counted. What is cropped or hidden on purpose stays so. A search result far down a table, and the place kept from Pages to Scroll and back and at a new window size. |
 | `turns` | 31 | A chapter that loads slowly: quick page turns, a new window size, going back. A book that fails to open, one book in two tabs, small touchpad steps, pinch, selection and swipe, the slider, quick clicks at the page's edge and on a cover, a double click on a word, Space and arrow keys on buttons and panels, fixed pages with Scroll chosen, two imports at once, messages that come into view, a download that breaks off, no install warning. |
 | `private` | 2 | In a private window Quire says it can't keep books, and doesn't call a good book damaged. |
 | `link` | 24 | No site access at the start; "Open EPUB in Quire" only on `.epub` links; Firefox's prompt for that one site, no and yes; access held for that site only; the book downloaded once with a GET and kept under its file name; no second prompt; a same-site redirect; a web page, a missing file, a redirect to a site without access; only http and https; the field on Quire's page; Content-Disposition names; a book behind a sign-in (the site's cookie sent); the list of allowed sites and giving one back. |
